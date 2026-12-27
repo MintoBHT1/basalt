@@ -7,6 +7,8 @@
 #include "basalt/model/batch_window.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/model/multi_gpu.hpp"
+#include "basalt/kernels/stq_dense.hpp"
+#include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
 
@@ -27,8 +29,8 @@ struct Shared;
 
 constexpr int kTensorCards = 2;
 
-/// True when `g` divides evenly across two cards on NVFP4 tile boundaries.
-bool tensor_fits(const Geometry& g, std::string& err);
+/// True when `g` divides evenly across two cards on tile boundaries (NVFP4, or STQ_PAIR1 dense when `has_stq`).
+bool tensor_fits(const Geometry& g, bool has_stq, std::string& err);
 
 /// Why `pack` cannot run on two cards at once, whatever they hold, or null: only NVFP4 products are divided, the drafter's too.
 const char* tensor_refusal(const Pack& pack, bool kv_host_vmm);
@@ -96,6 +98,13 @@ struct TensorShared {
     DraftHead head;                          ///< with a drafter
     double link_clocks = 0.0;                ///< clocks a byte takes over the slower card's link with both ways in use (peer access: 0)
     TpLink decode_link[kTensorCards];
+    /// [stq] model-agnostic two-card FP32 all-reduce pair (basalt/kernels/tp_allreduce.hpp: P2P or mapped host memory).
+    basalt::kernels::TpSync stq_sync[kTensorCards];
+    bool stq_sync_ready = false;
+    void* stq_prompt_pool[kTensorCards] = {};///< [stq] private STQ prompt scratch per card
+    basalt::kernels::StqPromptScratch stq_prompt_sc[kTensorCards];
+    void* stq_stage = nullptr;               ///< [stq] page-locked [chunk_rows][E] fp32 staging for prompt chunks
+    cudaEvent_t stq_ev[2] = {nullptr, nullptr};
     bool p2p = false;                        ///< the cards write each other's memory
     std::set<uint64_t> loaded;               ///< the sets of kernels the windows so far have put on the cards (tensor_window)
     /// Two chunks of a long read run at once: lane 0 on the sessions' own prompt paths and streams, lane 1 on these.

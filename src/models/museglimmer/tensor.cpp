@@ -16,6 +16,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -72,23 +73,34 @@ uint64_t draft_head_bytes1(const Geometry& g, int rows) {
 }
 
 const char* tensor_refusal(const Pack& pack, bool kv_host_vmm) {
-    if (pack.stq_trunk()) return "gpu-mode tensor: STQ-Trellis packs run on one card or split mode";
     if (pack.stq_drafter()) return "gpu-mode tensor: a pack with an STQ_PAIR1 drafter runs on one card or split mode";
     if (pack.mx8) return "gpu-mode tensor: 8-bit (MXFP8) packs run on one card or split mode";
     if (kv_host_vmm) return "gpu-mode tensor: --kv-resident host runs on one card or split mode";
     return nullptr;
 }
 
-bool tensor_fits(const Geometry& g, std::string& err) {
+bool tensor_fits(const Geometry& g, bool has_stq, std::string& err) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     if (g.n_head % 2 != 0 || g.n_kv % 2 != 0 || g.n_ff % 2 != 0) {
         err = "gpu-mode tensor: heads and feed-forward width must divide by 2";
         return false;
     }
     const int64_t E = g.n_embd;
+    const int64_t qd_full = (int64_t) g.n_head * g.hd;
+    const int64_t kd_full = (int64_t) g.n_kv * g.hd;
     const int64_t qd = (int64_t) (g.n_head / 2) * g.hd;
     const int64_t kd = (int64_t) (g.n_kv / 2) * g.hd;
     const int64_t ff = g.n_ff / 2;
+    if (has_stq) {
+        // STQ_PAIR1 shards: every row/K shard is a multiple of 128; the K halves of attn_output and down (K = qd, n_ff)
+        // are whole 128-column blocks; the fused attention epilogue needs kd >= 128.
+        if (E % 128 != 0 || E > 8192 || qd % 128 != 0 || kd % 128 != 0 || ff % 128 != 0 || (2 * qd + 2 * kd) % 128 != 0 ||
+            qd_full % 256 != 0 || g.n_ff % 256 != 0) {
+            err = "gpu-mode tensor: STQ-Trellis shards do not align to 128-row/column tiles";
+            return false;
+        }
+        return true;
+    }
     if (E % 8 != 0 || E > 8192 || qd % 128 != 0 || kd % 128 != 0 || !nvfp4p::fits(2 * qd + 2 * kd, E) ||
         !nvfp4p::fits(E, qd) || !nvfp4p::fits(ff, E) || !nvfp4p::fits(E, ff)) {
         err = "gpu-mode tensor: sharded projections do not align to NVFP4 tile boundaries";
@@ -111,7 +123,7 @@ bool MuseGlimmerModel::tensor_open(const model::GpuCards& cards, std::string& er
         err = "gpu-mode tensor: requires 2 GPUs";
         return false;
     }
-    if (!tensor_fits(pack_.geo, err)) return false;
+    if (!tensor_fits(pack_.geo, pack_.has_stq, err)) return false;
     tensor_ = pack_.geo.tensor = true;
     pack_.geo.chunk = kSmallChunk;   // two chunks at a time: each card holds two sets of buffers
     tensor_devs_ = {cards.cards[0].device, cards.cards[1].device};
@@ -247,6 +259,148 @@ bool MuseGlimmerModel::mat_k_shard(const std::string& name, int64_t rows, int64_
     return true;
 }
 
+// [stq] STQ_PAIR1 row slices: the bands of the 128-row aligned `slices` concatenated into one matrix on load_dev_.
+// The blob is trellis[rows/32][K/16][rate_n] uint32 (one 32-row band is K/16*rate_n words), suh[K] fp16, svh[rows] fp16.
+bool MuseGlimmerModel::stq_row_slices(const std::string& name, int64_t full_rows, int64_t K,
+                                      const std::vector<std::pair<int64_t, int64_t>>& slices, core::LoadPlan& reads, int file,
+                                      StqMat& m, std::string& err) {
+    (void) reads;
+    (void) file;
+    const TensorRef* t = pack_.find(name + ".weight");
+    int rate_n = 0;
+    if (!t || !stq_pair_type(t->type, rate_n) || t->section != "stq" || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != full_rows ||
+        t->bytes != stq_pair_blob_bytes(full_rows, K, rate_n)) {
+        err = name + ".weight" +
+              (t ? " is not an STQ_PAIR1 tensor [" + std::to_string(full_rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    if (K % 128 != 0 || full_rows % 32 != 0) {
+        err = name + ".weight: STQ shape not tile aligned";
+        return false;
+    }
+    int64_t dst_rows = 0;
+    for (const auto& [r0, n] : slices) {
+        if (r0 < 0 || n <= 0 || r0 + n > full_rows || r0 % 128 != 0 || n % 128 != 0) {
+            err = name + ".weight: unaligned STQ row shard";
+            return false;
+        }
+        dst_rows += n;
+    }
+    const int window = basalt::kernels::cpu::stq_pair_window(t->type);
+    const uint64_t band_bytes = (uint64_t) (K / 16) * (uint64_t) rate_n * 4u;
+    const uint64_t full_trellis = (uint64_t) full_rows * (uint64_t) K * (uint64_t) rate_n / 128u;
+    const uint64_t dst_trellis = (uint64_t) dst_rows * (uint64_t) K * (uint64_t) rate_n / 128u;
+    const uint64_t shard_bytes = stq_pair_blob_bytes(dst_rows, K, rate_n);
+    std::vector<uint8_t> host(shard_bytes);
+    uint64_t dst_band = 0;
+    for (const auto& [r0, n] : slices) {
+        const uint64_t src = t->offset + (uint64_t) (r0 / 32) * band_bytes;
+        const uint64_t bytes = (uint64_t) (n / 32) * band_bytes;
+        if (!platform::pread_all(fd_, host.data() + dst_band * band_bytes, bytes, src)) {
+            err = "cannot read " + name + ".weight";
+            return false;
+        }
+        dst_band += (uint64_t) (n / 32);
+    }
+    if (!platform::pread_all(fd_, host.data() + dst_trellis, (uint64_t) K * 2, t->offset + full_trellis)) {
+        err = "cannot read " + name + ".weight";
+        return false;
+    }
+    uint64_t dst_r = 0;
+    for (const auto& [r0, n] : slices) {
+        if (!platform::pread_all(fd_, host.data() + dst_trellis + (uint64_t) K * 2 + dst_r * 2, (uint64_t) n * 2,
+                                 t->offset + full_trellis + (uint64_t) K * 2 + (uint64_t) r0 * 2)) {
+            err = "cannot read " + name + ".weight";
+            return false;
+        }
+        dst_r += (uint64_t) n;
+    }
+    void* p = device_buf(shard_bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    {
+        const core::OnDevice on(load_dev_);
+        if (core::device_copy(p, host.data(), shard_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "device copy failed loading " + name;
+            return false;
+        }
+    }
+    m.blob = static_cast<const uint8_t*>(p);
+    m.rows = dst_rows;
+    m.K = K;
+    m.rate_n = rate_n;
+    m.window = window;
+    m.bytes = shard_bytes;
+    weight_bytes_ += shard_bytes;
+    return true;
+}
+
+// [stq] STQ_PAIR1 K halves: half r onto card r (each band's K/16-tile range copied; suh sliced; svh shared).
+bool MuseGlimmerModel::stq_k_shard(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+                                   std::vector<uint8_t>& host_tmp, StqMat* const (&to)[2], std::string& err) {
+    (void) reads;
+    (void) file;
+    const TensorRef* t = pack_.find(name + ".weight");
+    int rate_n = 0;
+    if (!t || !stq_pair_type(t->type, rate_n) || t->section != "stq" || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+        t->bytes != stq_pair_blob_bytes(rows, K, rate_n)) {
+        err = name + ".weight" + (t ? " is not an STQ_PAIR1 tensor" : " is missing");
+        return false;
+    }
+    const int64_t kh = K / 2;
+    if (K % 256 != 0 || kh % 128 != 0 || rows % 32 != 0) {
+        err = name + ".weight: unaligned STQ K shard";
+        return false;
+    }
+    const int window = basalt::kernels::cpu::stq_pair_window(t->type);
+    host_tmp.resize(t->bytes);
+    if (!platform::pread_all(fd_, host_tmp.data(), t->bytes, t->offset)) {
+        err = "cannot read " + name + ".weight";
+        return false;
+    }
+    const uint64_t band_full = (uint64_t) (K / 16) * (uint64_t) rate_n * 4u;
+    const uint64_t band_half = (uint64_t) (kh / 16) * (uint64_t) rate_n * 4u;
+    const uint64_t full_trellis = (uint64_t) rows * (uint64_t) K * (uint64_t) rate_n / 128u;
+    const uint64_t half_trellis = (uint64_t) rows * (uint64_t) kh * (uint64_t) rate_n / 128u;
+    const uint64_t shard_bytes = stq_pair_blob_bytes(rows, kh, rate_n);
+    std::vector<uint8_t> host_shard(shard_bytes);
+    for (int half = 0; half < 2; ++half) {
+        uint8_t* const dst = host_shard.data();
+        const uint8_t* const src = host_tmp.data();
+        for (int64_t b = 0; b < rows / 32; ++b)
+            std::memcpy(dst + (uint64_t) b * band_half, src + (uint64_t) b * band_full + (uint64_t) half * band_half, band_half);
+        std::memcpy(dst + half_trellis, src + full_trellis + (uint64_t) half * (uint64_t) kh * 2, (uint64_t) kh * 2);
+        std::memcpy(dst + half_trellis + (uint64_t) kh * 2, src + full_trellis + (uint64_t) K * 2, (uint64_t) rows * 2);
+        StqMat* const m = to[half];
+        if (!m) continue;
+        load_dev_ = device_of(half);
+        void* p = device_buf(shard_bytes);
+        if (!p) {
+            err = "out of device memory loading " + name;
+            return false;
+        }
+        {
+            const core::OnDevice on(load_dev_);
+            if (core::device_copy(p, host_shard.data(), shard_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "device copy failed loading " + name;
+                return false;
+            }
+        }
+        m->blob = static_cast<const uint8_t*>(p);
+        m->rows = rows;
+        m->K = kh;
+        m->rate_n = rate_n;
+        m->window = window;
+        m->bytes = shard_bytes;
+        weight_bytes_ += shard_bytes;
+    }
+    return true;
+}
+
 bool MuseGlimmerModel::tensor_load_layer(int l, core::LoadPlan& reads, int file, std::vector<uint8_t>& host_tmp,
                                          std::vector<uint8_t>& host_shard, std::string& err) {
     const Geometry& g = pack_.geo;
@@ -263,25 +417,50 @@ bool MuseGlimmerModel::tensor_load_layer(int l, core::LoadPlan& reads, int file,
         w[rank]->sh.n_head = g.n_head / 2;
         w[rank]->sh.n_kv = g.n_kv / 2;
         w[rank]->rope = w[rank]->sh.window > 0 ? rope_swa_[(size_t) rank] : rope_full_;
-        load_dev_ = device_of(rank);
-        const std::vector<std::pair<int64_t, int64_t>> qgkv_slices = {
-            {(int64_t) rank * qh, qh},
-            {qd + (int64_t) rank * qh, qh},
-            {2 * qd + (int64_t) rank * kh, kh},
-            {2 * qd + kd + (int64_t) rank * kh, kh},
-        };
-        const std::vector<std::pair<int64_t, int64_t>> ffn_slice = {{(int64_t) rank * ffh, ffh}};
-        if (!mat_row_slices(b + "attn_qgkv", 2 * qd + 2 * kd, E, qgkv_slices, reads, file, w[rank]->qgkv, err) ||
-            !mat_row_slices(b + "ffn_gate", g.n_ff, E, ffn_slice, reads, file, w[rank]->gate, err) ||
-            !mat_row_slices(b + "ffn_up", g.n_ff, E, ffn_slice, reads, file, w[rank]->up, err))
-            return false;
     }
-    if (!mat_k_shard(b + "attn_output", E, qd, reads, file, host_tmp, host_shard,
-                     {{&w[0]->o_half[0], &w[0]->o_half[1]}, {&w[1]->o_half[0], &w[1]->o_half[1]}}, err) ||
-        !mat_k_shard(b + "ffn_down", E, g.n_ff, reads, file, host_tmp, host_shard, {{&w[0]->down, nullptr}, {nullptr, &w[1]->down}}, err))
-        return false;
-    for (int rank = 0; rank < kTensorCards; ++rank) w[rank]->o = w[rank]->o_half[rank];
-    layer_bytes_.push_back(weight_bytes_ - before);
+    if (pack_.has_stq) {   // [stq] STQ_PAIR1 dense layer: qgkv row shards (4 segments), gate/up rows, o/down K halves
+        for (int rank = 0; rank < kTensorCards; ++rank) {
+            load_dev_ = device_of(rank);
+            const std::vector<std::pair<int64_t, int64_t>> qgkv_slices = {
+                {(int64_t) rank * qh, qh},
+                {qd + (int64_t) rank * qh, qh},
+                {2 * qd + (int64_t) rank * kh, kh},
+                {2 * qd + kd + (int64_t) rank * kh, kh},
+            };
+            const std::vector<std::pair<int64_t, int64_t>> ffn_slice = {{(int64_t) rank * ffh, ffh}};
+            if (!stq_row_slices(b + "attn_qgkv", 2 * qd + 2 * kd, E, qgkv_slices, reads, file, w[rank]->stq_qgkv, err) ||
+                !stq_row_slices(b + "ffn_gate", g.n_ff, E, ffn_slice, reads, file, w[rank]->stq_gate, err) ||
+                !stq_row_slices(b + "ffn_up", g.n_ff, E, ffn_slice, reads, file, w[rank]->stq_up, err))
+                return false;
+        }
+        StqMat* const o_to[2] = {&w[0]->stq_o, &w[1]->stq_o};
+        StqMat* const down_to[2] = {&w[0]->stq_down, &w[1]->stq_down};
+        if (!stq_k_shard(b + "attn_output", E, qd, reads, file, host_tmp, o_to, err) ||
+            !stq_k_shard(b + "ffn_down", E, g.n_ff, reads, file, host_tmp, down_to, err))
+            return false;
+        layer_bytes_.push_back(weight_bytes_ - before);
+    } else {
+        for (int rank = 0; rank < kTensorCards; ++rank) {
+            load_dev_ = device_of(rank);
+            const std::vector<std::pair<int64_t, int64_t>> qgkv_slices = {
+                {(int64_t) rank * qh, qh},
+                {qd + (int64_t) rank * qh, qh},
+                {2 * qd + (int64_t) rank * kh, kh},
+                {2 * qd + kd + (int64_t) rank * kh, kh},
+            };
+            const std::vector<std::pair<int64_t, int64_t>> ffn_slice = {{(int64_t) rank * ffh, ffh}};
+            if (!mat_row_slices(b + "attn_qgkv", 2 * qd + 2 * kd, E, qgkv_slices, reads, file, w[rank]->qgkv, err) ||
+                !mat_row_slices(b + "ffn_gate", g.n_ff, E, ffn_slice, reads, file, w[rank]->gate, err) ||
+                !mat_row_slices(b + "ffn_up", g.n_ff, E, ffn_slice, reads, file, w[rank]->up, err))
+                return false;
+        }
+        if (!mat_k_shard(b + "attn_output", E, qd, reads, file, host_tmp, host_shard,
+                         {{&w[0]->o_half[0], &w[0]->o_half[1]}, {&w[1]->o_half[0], &w[1]->o_half[1]}}, err) ||
+            !mat_k_shard(b + "ffn_down", E, g.n_ff, reads, file, host_tmp, host_shard, {{&w[0]->down, nullptr}, {nullptr, &w[1]->down}}, err))
+            return false;
+        for (int rank = 0; rank < kTensorCards; ++rank) w[rank]->o = w[rank]->o_half[rank];
+        layer_bytes_.push_back(weight_bytes_ - before);
+    }
 
     for (int rank = 0; rank < kTensorCards; ++rank) {
         load_dev_ = device_of(rank);
@@ -289,10 +468,16 @@ bool MuseGlimmerModel::tensor_load_layer(int l, core::LoadPlan& reads, int file,
         if (!(w[rank]->attn_norm = norm(b + "attn_norm.weight", true, err)) ||
             !(w[rank]->post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
             !(w[rank]->ffn_norm = norm(b + "ffn_norm.weight", true, err)) ||
-            !(w[rank]->post_ffw = norm(b + "post_ffw_norm.weight", true, err)) ||
-            !(w[rank]->in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
-            !(w[rank]->in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
+            !(w[rank]->post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
             return false;
+        // STQ layers do not need the NVFP4 static input scales (loaded only when the pack has them).
+        const bool stq_gu = w[rank]->stq_gate.blob != nullptr && w[rank]->stq_up.blob != nullptr;
+        if (!stq_gu || pack_.find(b + "ffn_gate.input_scale")) {
+            if (!(w[rank]->in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err))) return false;
+        }
+        if (w[rank]->stq_down.blob == nullptr || pack_.find(b + "ffn_down.input_scale")) {
+            if (!(w[rank]->in_down = small_f32(b + "ffn_down.input_scale", reads, file, err))) return false;
+        }
     }
     return true;
 }
@@ -346,8 +531,8 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
     floor_shape_ = floor_shapes_[0];
     ctx_ = want;
     basalt::log::info("basalt museglimmer",
-                      "weights: %.2f GiB of NVFP4 tensor-sharded across 2 cards; context %lld x %d sessions, %s KV",
-                      (double) weight_bytes_ / (double) (1ull << 30), (long long) ctx_, n_sess, kv_name(kv_));
+                      "weights: %.2f GiB of %s tensor-sharded across 2 cards; context %lld x %d sessions, %s KV",
+                      (double) weight_bytes_ / (double) (1ull << 30), pack_.has_stq ? "STQ_PAIR1" : "NVFP4", (long long) ctx_, n_sess, kv_name(kv_));
     return {};
 }
 
@@ -366,7 +551,7 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         return;
     }
     std::string fit_err;
-    if (!tensor_fits(g, fit_err)) {
+    if (!tensor_fits(g, pack.has_stq, fit_err)) {
         p.why = fit_err;
         return;
     }
@@ -399,7 +584,20 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
             if (t.type == kTypeBF16) replicated_norm_w += core::cuda_malloc_bytes(t.bytes * 2);
             else if (t.type == kTypeNvfp4Planes)   // the attention's output: both halves on each card
                 sharded_layer_w += core::cuda_malloc_bytes(t.bytes / 2) * (name.ends_with(".attn_output.weight") ? 2 : 1);
-            else replicated_norm_w += core::cuda_malloc_bytes(t.bytes);
+            else {
+                int rn = 0;
+                const int64_t qh = (int64_t) (g.n_head / 2) * g.hd, kh = (int64_t) (g.n_kv / 2) * g.hd, ffh = g.n_ff / 2;
+                uint64_t sh = 0;
+                if (pack.has_stq && stq_pair_type(t.type, rn) && name.ends_with(".weight")) {   // STQ_PAIR1 shard per card
+                    if (name.ends_with(".attn_qgkv.weight")) sh = stq_pair_blob_bytes(2 * qh + 2 * kh, g.n_embd, rn);
+                    else if (name.ends_with(".attn_output.weight")) sh = stq_pair_blob_bytes(g.n_embd, qh, rn);
+                    else if (name.ends_with(".ffn_gate.weight") || name.ends_with(".ffn_up.weight"))
+                        sh = stq_pair_blob_bytes(ffh, g.n_embd, rn);
+                    else if (name.ends_with(".ffn_down.weight")) sh = stq_pair_blob_bytes(g.n_embd, ffh, rn);
+                }
+                if (sh != 0) sharded_layer_w += core::cuda_malloc_bytes(sh);
+                else replicated_norm_w += core::cuda_malloc_bytes(t.bytes);
+            }
         } else {
             main_only_w += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
         }

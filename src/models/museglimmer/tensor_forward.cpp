@@ -14,7 +14,9 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
+#include <thread>
 #include <string>
 
 namespace basalt::models::museglimmer {
@@ -50,6 +52,10 @@ InboxLayout inbox_layout(int tile_rows, int E) {
 
 TensorShared::~TensorShared() {
     sync();
+    if (stq_sync_ready) {   // [stq] model-agnostic all-reduce pair (P2P or mapped host memory)
+        basalt::kernels::tp_sync_free(stq_sync);
+        stq_sync_ready = false;
+    }
     for (int r = 0; r < kTensorCards; ++r) {
         const core::OnDevice on(devs[r]);
         ahead[r].reset();
@@ -87,7 +93,17 @@ TensorShared::~TensorShared() {
         if (gen_dev[1]) cudaFree(gen_dev[1]);
         if (inbox[1]) cudaFree(inbox[1]);
     }
+    for (int r = 0; r < kTensorCards; ++r) {
+        if (stq_prompt_pool[r]) {
+            const core::OnDevice on(devs[r]);
+            cudaFree(stq_prompt_pool[r]);
+            stq_prompt_pool[r] = nullptr;
+        }
+    }
     if (host_slab) cudaFreeHost(host_slab);
+    if (stq_stage) cudaFreeHost(stq_stage);
+    for (cudaEvent_t e : stq_ev)
+        if (e) cudaEventDestroy(e);
 }
 
 bool TensorShared::sync() const {
@@ -275,6 +291,49 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         dl.tile_rows = tile;
     }
     if (!p2p && !time_links(err)) return false;
+    if (m.pack().has_stq) {   // [stq] two-card FP32 all-reduce (basalt/kernels/tp_allreduce.hpp): P2P or the mapped host slab
+        basalt::kernels::TpLink link = basalt::kernels::TpLink::Host;
+        std::string lerr;
+        if (!basalt::kernels::tp_link_choose(devs[0], devs[1], "", link, lerr)) {
+            err = lerr.empty() ? "cannot choose the STQ tensor-parallel link" : lerr;
+            return false;
+        }
+        // decode: plain FP32 allreduce (small); prompt: 12-bit packed rows (25/16 bytes per element) in slices
+        const int max_rows = std::max({rows, kBatchRows, 2 * kRows});
+        const int64_t max_elems = (int64_t) max_rows * (int64_t) E;
+        const int64_t sliced_elems = (int64_t) chunk_rows(m.geo()) * (int64_t) E;
+        if (!basalt::kernels::tp_sync_alloc(stq_sync, devs[0], devs[1], (int) max_elems, sliced_elems, link, lerr, false, true)) {
+            err = lerr.empty() ? "cannot allocate the STQ tensor-parallel all-reduce buffers" : lerr;
+            return false;
+        }
+        stq_sync_ready = true;
+        basalt::log::info("basalt museglimmer", "gpu-mode tensor: STQ all-reduce over %s, %d FP32 decode / %lld packed prompt values",
+                          basalt::kernels::tp_link_name(link), (int) max_elems, (long long) sliced_elems);
+    }
+    if (m.pack().has_stq) {   // [stq] private STQ prompt scratch per card: no aliasing with qp_/qg_/att_/mlp_
+        const int C = chunk_rows(m.geo());
+        const int64_t max_e = std::max<int64_t>(m.geo().n_embd, (int64_t) m.geo().n_head * m.geo().hd);
+        const size_t bytes = basalt::kernels::stq_prompt_scratch_bytes(C, max_e, m.geo().n_ff);
+        for (int r = 0; r < kTensorCards; ++r) {
+            const core::OnDevice on(devs[r]);
+            if (cudaMalloc(&stq_prompt_pool[r], bytes) != cudaSuccess) {
+                cudaGetLastError();
+                err = "out of device memory for the STQ prompt scratch";
+                return false;
+            }
+            basalt::kernels::stq_prompt_scratch_init(stq_prompt_sc[r], stq_prompt_pool[r], C, (int) max_e, m.geo().n_ff);
+        }
+    }
+    if (m.pack().has_stq) {   // [stq] page-locked staging for the prompt chunks' rows and the picture rows
+        const size_t bytes = (size_t) chunk_rows(m.geo()) * (size_t) E * sizeof(float);
+        if (cudaHostAlloc(&stq_stage, bytes, cudaHostAllocPortable) != cudaSuccess ||
+            cudaEventCreateWithFlags(&stq_ev[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&stq_ev[1], cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            err = "out of page-locked memory for the STQ prompt staging";
+            return false;
+        }
+    }
     basalt::log::info("basalt museglimmer", "gpu-mode tensor: CUDA%d and CUDA%d link over %s", devs[0], devs[1],
                       p2p ? "P2P" : "host memory");
     return init_head(m, tile, err) && init_lanes(m, err);
@@ -365,6 +424,65 @@ void Session::tensor_begin(int rank, int rows) {
 }
 
 void Session::tensor_layer(int l, int rank, int rows, bool tree) {
+    if (m_.pack().has_stq) {
+        // [stq] STQ_PAIR1 dense layer, two cards: qgkv row shard (16 Q + 16 gate + 1 K + 1 V), attention on 16 heads /
+        // 1 KV head, attention output K half (fused epilogue prepped) + FP32 all-reduce, gate/up row halves + down K half
+        // (fused STQ MLP) + FP32 all-reduce, then the shared post-FFN norm and residual.
+        TensorShared& ts = *sh_->tensor;
+        Shared& x = rank == 0 ? *x_ : *ts.sh1;
+        const cudaStream_t st = rank == 0 ? stream_ : ts.stream1;
+        const int E = g_.n_embd;
+        const int64_t qd_l = (int64_t) (g_.n_head / 2) * g_.hd;
+        const int64_t kd_l = (int64_t) (g_.n_kv / 2) * g_.hd;
+        const int64_t QG = 2 * qd_l + 2 * kd_l;
+        const int32_t* pos = x.io + x.R;
+        const LayerWeights& w = m_.layer(l, rank);
+        const LayerShape& s = w.sh;
+        stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        Prep p;
+        p.q = x.qg, p.k = x.qg + 2 * qd_l, p.v = x.qg + 2 * qd_l + kd_l, p.ldq = p.ldk = p.ldv = QG;
+        p.pos = pos;
+        p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
+        p.sh = s;
+        p.kv_type = m_.layer_kv_type(l);
+        p.q_out = x.qp;
+        p.kv = kv_segs_rank(l, rank);
+        p.tree = tree ? x.tree : nullptr;
+        p.warm_keys = 8192;
+        attn_prep(p, rows, st);
+        Attn a;
+        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd_l, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
+        a.kv = p.kv;
+        a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());
+        a.scratch = x.attn_scr;
+        a.act = x.act;
+        a.tree = p.tree;
+        a.stq_suh = w.stq_o.suh();   // fused attention epilogue: this card's K half (2048) of the o input transform
+        a.stq_hi = x.stq.act_hi;
+        a.stq_inv = x.stq.act_inv;
+        a.stq_r0 = 0;
+        a.stq_T = rows;
+        attn_rows(a, qd_l, rows, st);
+        stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        const int64_t rne = (int64_t) rows * E;
+        basalt::kernels::tp_allreduce_f32(x.tmp, x.tmp, (int) rne, ts.stq_sync[rank], st);
+        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+        stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows, x.stq, st);
+        basalt::kernels::tp_allreduce_f32(x.mlp, x.mlp, (int) rne, ts.stq_sync[rank], st);
+        FfnEnd fe;
+        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+        if (l + 1 < g_.n_layers) {
+            fe.next_w = m_.layer(l + 1, rank).attn_norm;
+            fe.act = x.act;
+        } else if (rank == 0) {
+            fe.next_w = m_.output_norm();
+            fe.xn = x.xn;
+        }
+        ffn_end(fe, rows, E, st);
+        for (int j = 0; rank == 0 && j < kTaps; ++j)
+            if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);
+        return;
+    }
     TensorShared& ts = *sh_->tensor;
     Shared& x = rank == 0 ? *x_ : *ts.sh1;
     const cudaStream_t st = rank == 0 ? stream_ : ts.stream1;
@@ -554,6 +672,10 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
 // partial sums cross packed. The chunk before it on the other lane has written and read a layer's cells before this one writes
 // them (PromptLane::read), so two chunks can be in flight.
 void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, int k, bool drafted, bool kv_only) {
+    if (m_.pack().has_stq) {   // [stq] synchronous two-thread STQ prompt chunk (O and down partial sums cross on tp_allreduce)
+        tensor_prompt_stq(tokens, pic, n, pos0);
+        return;
+    }
     TensorShared& ts = *sh_->tensor;
     if (*ts.err_host != 0) throw std::runtime_error("tensor-parallel peer synchronization timed out");
     PromptLane& a = ts.lanes[k];

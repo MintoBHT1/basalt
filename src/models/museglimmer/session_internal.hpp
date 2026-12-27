@@ -385,6 +385,7 @@ private:
     /// `drafted`, `kv_only`: as split_prompt takes them.
     void tensor_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int lane = 0, bool drafted = true,
                        bool kv_only = false);
+    void tensor_prompt_stq(const int32_t* tokens, const float* rows, int n, int64_t pos0);
     int tensor_read(const model::PrefillRequest& r, int t0);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold

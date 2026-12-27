@@ -373,6 +373,13 @@ private:
     /// A matrix's halves by K: to[card][half] takes a half onto a card (null: that card goes without it).
     bool mat_k_shard(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                      std::vector<uint8_t>& host_tmp, std::vector<uint8_t>& host_shard, Mat* const (&to)[2][2], std::string& err);
+    /// STQ_PAIR1 row shards: the concatenated bands of `slices` (128-row aligned) into one matrix on load_dev_.
+    bool stq_row_slices(const std::string& name, int64_t full_rows, int64_t K,
+                        const std::vector<std::pair<int64_t, int64_t>>& slices, core::LoadPlan& reads, int file, StqMat& m,
+                        std::string& err);
+    /// STQ_PAIR1 K halves (each 128-column aligned): half r onto card r (`to[r]`).
+    bool stq_k_shard(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+                     std::vector<uint8_t>& host_tmp, StqMat* const (&to)[2], std::string& err);
     bool tensor_load_layer(int l, core::LoadPlan& reads, int file, std::vector<uint8_t>& host_tmp,
                            std::vector<uint8_t>& host_shard, std::string& err);
     model::Result tensor_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules);

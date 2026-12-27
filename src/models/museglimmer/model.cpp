@@ -423,7 +423,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
     if (pack_.stq_trunk()) {
-        for (int c = 0; c < cut_.cards(); ++c) {
+        for (int c = 0; c < cards(); ++c) {
             const core::OnDevice on(device_of(c));
             stq_dense_prepare_device();
         }

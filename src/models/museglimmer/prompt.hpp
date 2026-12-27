@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/kernels/stq_dense.hpp"
+#include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
@@ -94,6 +95,10 @@ public:
     /// these and no tap taken here follows it, ends at its keys and values, and x_rows() is then not the residual.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced, int adapter = -1, bool taps = true, bool kv_only = false);
+    // [stq] [tensor] one card's half of an STQ_PAIR1 prompt chunk: qgkv row shard, this card's 16 heads / 1 KV head,
+    // attention output K half and down K half (each partial [rows][E] FP32 crossing via `sync[rank]`), 16-channel MLP.
+    void forward_stq_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
+                        const basalt::kernels::TpSync* sync, const basalt::kernels::StqPromptScratch& sc, bool taps);
     float* x_rows() const { return x_; }       ///< the residual rows [chunk][E] (fp32)
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [chunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))

@@ -718,6 +718,88 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     }
 }
 
+// [stq] [tensor] one card's half of an STQ_PAIR1 prompt chunk. Every product runs on this card's shard: qgkv rows
+// (16 Q + 16 gate + 1 K + 1 V), attention on 16 heads / 1 KV head over this card's caches, o K half (the heads' 2048
+// columns), gate/up row halves (F/2 channels, the same interval as down's K half) and down K half. The two partial
+// sums ([rows][E] FP32) cross through tp_allreduce_f32 on `sync[rank]`; every other buffer (x_, tmp_, qg_, mlp_, att_)
+// keeps the full single-card layout, and the gate/up SwiGLU output is sliced to fit the idle qg_ plane.
+void PromptPath::forward_stq_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
+                                cudaStream_t st, const basalt::kernels::TpSync* sync,
+                                const basalt::kernels::StqPromptScratch& sc, bool taps) {
+    basalt::kernels::StqPromptScratch lsc = sc;
+    lsc.spare = nullptr;
+    lsc.spare_bytes = 0;
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const int E = g.n_embd;
+    const int64_t qd_full = (int64_t) g.n_head * g.hd;
+    const int64_t qd = (int64_t) (g.n_head / 2) * g.hd;
+    const int64_t kd = (int64_t) (g.n_kv / 2) * g.hd;
+    const int64_t QG = 2 * qd + 2 * kd;
+    const int64_t F_l = g.n_ff / 2;
+    const int n_layers = g.n_layers;
+    // 12-bit packed partial sum (25/16 bytes per element), pipelined over slices; `att_` is dead after attention and
+    // doubles as the BF16 sum destination before converting back to FP32 in `mlp_`.
+    const auto packed_sum = [&]() {
+        const basalt::kernels::TpSliced p = basalt::kernels::tp_packed_begin(
+            mlp_, reinterpret_cast<uint16_t*>(att_), rows, E, sync[rank], st);
+        for (int s = 0; s < p.slices; ++s) {
+            int r0 = 0, nr = 0;
+            basalt::kernels::tp_sliced_rows(p, s, r0, nr);
+            const uint16_t* sum = basalt::kernels::tp_packed_slice(p, s, sync[rank], st);
+            basalt::kernels::to_f32(sum, mlp_ + (size_t) r0 * E, (int64_t) nr * E, st);
+        }
+        basalt::kernels::tp_packed_end(p, sync[rank], st);
+    };
+    if (rows <= 0 || n_layers <= 0) return;
+    stq_rms_norm_f32(x_, m.layer(0, rank).attn_norm, g.rms_eps, rows, E, tmp_, st);
+    // The gate/up SwiGLU output (h) lives at qp_ (dead after attention) in row slices sized so that it never reaches
+    // hi_down inside the STQ scratch pool; the down product reads h at qp_ and writes its hi_down prep beyond it.
+    const int64_t max_e = std::max<int64_t>(E, qd_full);
+    const int64_t h_room = ((2 * (int64_t) cap() * max_e * 2) + 255) & ~(int64_t) 255;
+    const int64_t h_rows_max = std::max<int64_t>(1, h_room / (F_l * 4));
+    const int slice = (int) std::min<int64_t>(rows, h_rows_max);
+    for (int l = 0; l < n_layers; ++l) {
+        const LayerWeights& w = m.layer(l, rank);
+        const LayerShape& s = w.sh;
+        stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, lsc, st);
+        Prep p;
+        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps;
+        p.sh = s;
+        p.kv_type = m.layer_kv_type(l);
+        p.q_out = qp_;
+        p.kv.c[0] = caches[(size_t) l];
+        attn_prep(p, rows, st);
+        AttnPrompt a;
+        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l);
+        a.kv = caches[(size_t) l];
+        a.out = att_;
+        attn_prompt(a, rows, st);
+        // attention output: this card's K half (2048) of the o input -> partial [rows][E] in mlp_ -> all-reduce -> norm
+        stq_prompt_gemm(dense_of(w.stq_o), att_, false, mlp_, E, rows, lsc, st);
+        packed_sum();
+        add_norm(x_, mlp_, w.post_attn, g.post_eps, rows, E, st);
+        // MLP: ffn norm -> gate/up row halves + SwiGLU in row slices (h in the idle qg_ plane) -> down K half
+        stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
+        float* const h = qp_;
+        for (int t0 = 0; t0 < rows; t0 += slice) {
+            const int nr = std::min(slice, rows - t0);
+            basalt::kernels::stq_prompt_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), tmp_ + (size_t) t0 * E, false, h, nullptr, nr, lsc, st);
+            stq_prompt_gemm(dense_of(w.stq_down), h, false, mlp_ + (size_t) t0 * E, E, nr, lsc, st);
+        }
+        packed_sum();
+        FfnEnd fe;
+        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+        if (l + 1 < n_layers) fe.next_w = m.layer(l + 1, rank).attn_norm, fe.xn = tmp_;
+        ffn_end(fe, rows, E, st);
+        if (taps) {
+            for (int j = 0; j < kTaps; ++j)
+                if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        }
+    }
+}
+
 const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
