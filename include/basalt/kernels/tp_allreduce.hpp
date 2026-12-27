@@ -126,6 +126,22 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err);
 /// more than the inbox holds goes in inbox-sized pieces.
 void tp_allreduce_f32(const float* in_local, float* out, int n_elems, const TpSync& sync, void* stream);
 
+/// The STQ tensor branch's fused decode all-reduce + epilogue (kernels/glue.cu's add_norm_pack, bit for bit): one
+/// kernel does the PUSH protocol (the same ring and sync as tp_allreduce_f32) and then, per row, x += rms(y) * w
+/// (eps) and act = rms(x) * w_next (eps_next) as bf16, with y = this rank's `in_local` row plus the peer's in rank
+/// order.  `rows * width` must fit the inbox in one piece and width be at most 8192 (a multiple of 4); the caller's
+/// all-reduce output buffer is not written (the sums stay in registers).  A fixed small grid, a block per several
+/// rows, so every block of the protocol's arrival barrier is always resident.
+void tp_allreduce_f32_add_norm_fused(const float* in_local, float* x, const float* w, float eps, const float* w_next,
+                                     float eps_next, void* act, int rows, int width, const TpSync& sync, void* stream);
+
+/// The same fused all-reduce with kernels/glue.cu's ffn_end: x += rms(y) * n_post (eps_post) and, with `next_w`,
+/// act = bf16(rms(x) * next_w) and xn = rms(x) * next_w (eps) in fp32.  `next_w` null skips the pack (the last
+/// layer's rank 1).
+void tp_allreduce_f32_ffn_end_fused(const float* in_local, float* x, const float* n_post, float eps_post,
+                                    const float* next_w, float eps, void* act, float* xn, int rows, int width,
+                                    const TpSync& sync, void* stream);
+
 /// Widest tp_allmax_f32.
 inline constexpr int kTpAllmaxMax = 64;
 

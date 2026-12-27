@@ -464,21 +464,40 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
         a.stq_T = rows;
         attn_rows(a, qd_l, rows, st);
         stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        // [stq] rows >= 3: the fused all-reduce + add_norm + pack (kernels/cuda/tp_allreduce.cu, a fixed small grid:
+        // the protocol's arrival barrier needs every block resident).  rows <= 2 keeps the split kernels (the 1-block
+        // all-reduce and its PDL timing are specific to them); over the inbox keeps the sliced all-reduce's logic.
         const int64_t rne = (int64_t) rows * E;
-        basalt::kernels::tp_allreduce_f32(x.tmp, x.tmp, (int) rne, ts.stq_sync[rank], st);
-        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
-        stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows, x.stq, st);
-        basalt::kernels::tp_allreduce_f32(x.mlp, x.mlp, (int) rne, ts.stq_sync[rank], st);
-        FfnEnd fe;
-        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
-        if (l + 1 < g_.n_layers) {
-            fe.next_w = m_.layer(l + 1, rank).attn_norm;
-            fe.act = x.act;
-        } else if (rank == 0) {
-            fe.next_w = m_.output_norm();
-            fe.xn = x.xn;
+        const bool fused_ok = rows >= 3 && rne <= (int64_t) ts.stq_sync[rank].max_f32_elems && E <= 8192 && (E & 3) == 0;
+        if (fused_ok) {
+            basalt::kernels::tp_allreduce_f32_add_norm_fused(x.tmp, x.x, w.post_attn, g_.post_eps, w.ffn_norm,
+                                                             g_.rms_eps, x.act, rows, E, ts.stq_sync[rank], st);
+        } else {
+            basalt::kernels::tp_allreduce_f32(x.tmp, x.tmp, (int) rne, ts.stq_sync[rank], st);
+            add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         }
-        ffn_end(fe, rows, E, st);
+        stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows, x.stq, st);
+        // [stq] the fused all-reduce + ffn_end (rows <= 2 or over the inbox: the split kernels, as above)
+        if (fused_ok) {
+            const float* fe_next_w = l + 1 < g_.n_layers ? m_.layer(l + 1, rank).attn_norm
+                                                         : (rank == 0 ? m_.output_norm() : nullptr);
+            void* fe_act = l + 1 < g_.n_layers ? (void*) x.act : nullptr;
+            float* fe_xn = (l + 1 == g_.n_layers && rank == 0) ? x.xn : nullptr;
+            basalt::kernels::tp_allreduce_f32_ffn_end_fused(x.mlp, x.x, w.post_ffw, g_.post_eps, fe_next_w,
+                                                            g_.rms_eps, fe_act, fe_xn, rows, E, ts.stq_sync[rank], st);
+        } else {
+            basalt::kernels::tp_allreduce_f32(x.mlp, x.mlp, (int) rne, ts.stq_sync[rank], st);
+            FfnEnd fe;
+            fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+            if (l + 1 < g_.n_layers) {
+                fe.next_w = m_.layer(l + 1, rank).attn_norm;
+                fe.act = x.act;
+            } else if (rank == 0) {
+                fe.next_w = m_.output_norm();
+                fe.xn = x.xn;
+            }
+            ffn_end(fe, rows, E, st);
+        }
         for (int j = 0; rank == 0 && j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);
         return;
