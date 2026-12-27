@@ -20,6 +20,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
         const int64_t left = std::min<int64_t>(r.output_remaining, m_.context() - r.pos);
+        window_words(words_needed(r), head);
         if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, left > t0 ? left - t0 : 0))
             return {model::Status::Error, "museglimmer: " + err};
         draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
@@ -82,6 +83,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
     }
     std::string err;
+    window_words(words_needed(r), N);
     if (!forward(tok, N, r.pos, N, err, pos, true)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
@@ -151,8 +153,10 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
             return true;
         }
         float* dacc = x_->draft.dacc;
+        // row1_ names a moved row's place; leave card 1's rows where they are (no copy): whole_rows reads them there
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {
+                row1_[k] = tc.path[k];
                 cudaMemcpyAsync(dacc + (size_t) k * E, dacc + (size_t) tc.path[k] * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
                 cudaMemcpyAsync(logits_ + (size_t) k * V, logits_ + (size_t) tc.path[k] * V, (size_t) V * 4, cudaMemcpyDeviceToDevice,
                                 stream_);
@@ -300,6 +304,14 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     mirrored_ = 0;
     view_ = &v;
     bool ok = true;
+    if (m_.tensor()) {   // the most words a slot's draw needs; whole rows once one needs those
+        int& words = sh_->tensor->window.words;
+        words = 1;
+        for (int i = 0; i < v.n && words > 0; ++i) {
+            const int n = static_cast<Session*>(v.ss[i])->words_needed(v.reqs[i]);
+            words = n == 0 ? 0 : std::max(words, n);
+        }
+    }
     if (m_.tensor()) ok = tensor_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
     else if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
     else body(v.w.rows, v.w.rows, sh_->blog);
@@ -323,7 +335,14 @@ void Session::batch_take(const model::BatchView& v, int i) {
         else note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
     }
     head_rows_ = h;
+    window_words(m_.tensor() ? sh_->tensor->window.words : 0, h);
     if (h == 0) return;
+    if (words_ > 0 && sh_->tensor->window.blog1) {
+        const WindowHead& w = sh_->tensor->window;
+        const core::OnDevice on1(sh_->tensor->devs[1]);
+        cudaMemcpyAsync(logits1_, w.blog1 + (size_t) (sg.row0 + sg.rows - h) * w.n1, (size_t) h * w.n1 * 4, cudaMemcpyDeviceToDevice,
+                        sh_->tensor->stream1);
+    }
     cudaMemcpyAsync(logits_, blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
@@ -394,6 +413,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
+    if (!whole_rows(row, 1)) return {model::Status::Error, "museglimmer: the second card's words of the row did not come"};
     int32_t t = 0;
     if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
@@ -403,6 +423,8 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
+    if (!whole_rows(row0, n)) return {model::Status::Error, "museglimmer: the second card's words of the rows did not come"};
+    whole_for_ = kWholeWindows;
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "museglimmer: the log probabilities failed"};
@@ -435,6 +457,7 @@ model::Result Session::set_low_memory(bool, int64_t&) {
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
+    if (!whole_rows(row, 1)) return {model::Status::Error, "museglimmer: the second card's words of the row did not come"};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "museglimmer: copying the logits failed"};
     return {};

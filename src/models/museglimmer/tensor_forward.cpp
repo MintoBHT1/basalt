@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <thread>
 #include <string>
+#include <vector>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -73,14 +74,18 @@ TensorShared::~TensorShared() {
             if (a.stage[r]) cudaFreeHost(a.stage[r]);
         }
         if (ahead_stream[r]) cudaStreamDestroy(ahead_stream[r]);
-        for (cudaEvent_t e : r == 0 ? std::array{head.packed, head.left, head.merged} : std::array{head.taken, head.done, cudaEvent_t{}})
+        for (cudaEvent_t e : r == 0 ? std::array{head.packed, head.left, head.merged, window.placed}
+                                    : std::array{head.taken, head.done, window.listed, cudaEvent_t{}})
             if (e) cudaEventDestroy(e);
-        for (float* p : r == 0 ? std::array{head.parts, (float*) nullptr} : std::array{head.logits1, head.parts1})
+        for (float* p : r == 0 ? std::array{head.parts, (float*) nullptr, (float*) nullptr, (float*) nullptr}
+                               : std::array{head.logits1, head.parts1, window.norm1, window.blog1})
             if (p) cudaFree(p);
         if (r == 0 && head.out) cudaStreamDestroy(head.out);
     }
     if (head.rows_h) cudaFreeHost(head.rows_h);
     if (head.parts_h) cudaFreeHost(head.parts_h);
+    if (window.words_h) cudaFreeHost(window.words_h);
+    if (window.row_h) cudaFreeHost(window.row_h);
     {
         const core::OnDevice on(devs[0]);
         if (gen_dev[0]) cudaFree(gen_dev[0]);
@@ -163,23 +168,49 @@ bool TensorShared::init_head(const MuseGlimmerModel& m, int rows, std::string& e
     if (!m.has_drafter() || r1 == 0) return true;
     const int nc = bk::row_logprobs_chunks(g.n_vocab), c1 = nc - (int) ((m.head().rows - r1) / bk::kLogprobChunk);
     const size_t R = (size_t) std::max(rows, kBatchRows), part = (size_t) bk::logprob_part_floats(g.draft.top_k) * 4;
+    {   // the main head is NVFP4 in every pack: its rows split where each card's product keeps the whole one's bits
+        if (!m.pack().mx8) {
+            wg::Call c;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = g.n_embd;
+            c.m[0].rows = m.head().rows;
+            const core::OnDevice on(devs[0]);
+            window.first1 = wg::cut_rows(c, m.head().rows - r1);
+            window.n1 = window.first1 > 0 ? std::max<int64_t>(g.n_vocab - window.first1, 0) : 0;
+        }
+    }
+    const size_t norm = (size_t) g.n_embd * 4;
+    std::vector<float> w(norm / 4);
     bool ok = true;
     const auto event = [&](cudaEvent_t& e) { ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess; };
     const auto dev = [&](float*& p, size_t bytes) { ok = ok && cudaMalloc((void**) &p, bytes) == cudaSuccess; };
     {
-        const core::OnDevice on(devs[1]);
-        event(head.taken), event(head.done);
-        dev(head.logits1, R * (size_t) r1 * 4), dev(head.parts1, R * (size_t) c1 * part);
+        const core::OnDevice on(devs[0]);
+        event(window.placed);
+        ok = ok && cudaMemcpy(w.data(), m.output_norm(), norm, cudaMemcpyDeviceToHost) == cudaSuccess;
     }
+    {
+        const core::OnDevice on(devs[1]);
+        event(head.taken), event(head.done), event(window.listed);
+        dev(head.logits1, R * (size_t) r1 * 4), dev(head.parts1, R * (size_t) c1 * part), dev(window.norm1, norm);
+        if (m.sessions() > 1 && window.n1 > 0) dev(window.blog1, (size_t) kBatchRows * (size_t) window.n1 * 4);
+        ok = ok && cudaMemcpy(window.norm1, w.data(), norm, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    if (window.n1 > 0)
+        basalt::log::info("basalt museglimmer", "gpu-mode tensor: main head shared, card 0 words [0, %lld), card 1 words [%lld, %lld), %d words a row",
+                          (long long) window.first1, (long long) window.first1, (long long) g.n_vocab, bk::kSamplerNarrowMax);
     const core::OnDevice on(devs[0]);
     event(head.packed), event(head.left), event(head.merged);
     dev(head.parts, R * (size_t) nc * part);
     ok = ok && cudaStreamCreateWithFlags(&head.out, cudaStreamNonBlocking) == cudaSuccess &&
          cudaHostAlloc((void**) &head.rows_h, R * (size_t) g.n_embd * 2, cudaHostAllocPortable) == cudaSuccess &&
-         cudaHostAlloc((void**) &head.parts_h, R * (size_t) c1 * part, cudaHostAllocPortable) == cudaSuccess;
+         cudaHostAlloc((void**) &head.parts_h, R * (size_t) c1 * part, cudaHostAllocPortable) == cudaSuccess &&
+         cudaHostAlloc((void**) &window.words_h, (size_t) kBatchRows * bk::kSamplerNarrowMax * sizeof(bk::RowWord),
+                       cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+         cudaHostAlloc((void**) &window.row_h, (size_t) std::max<int64_t>(window.n1, 1) * 4, cudaHostAllocPortable) == cudaSuccess;
     if (!ok) {
         cudaGetLastError();
-        err = "out of memory for the drafts' head on two cards";
+        err = "out of memory for the head on two cards";
     }
     return ok;
 }
@@ -383,11 +414,19 @@ void TensorShared::arrive(PromptLane& a, int part) const {
 }
 
 bool Session::tensor_init(std::string& err) {
-    if (sh_->tensor) return true;
-    auto ts = std::make_unique<TensorShared>();
-    if (!ts->init(m_, sh_->R, err)) return false;
-    sh_->tensor = std::move(ts);
-    return true;
+    if (!sh_->tensor) {
+        auto ts = std::make_unique<TensorShared>();
+        if (!ts->init(m_, sh_->R, err)) return false;
+        sh_->tensor = std::move(ts);
+    }
+    const WindowHead& w = sh_->tensor->window;
+    if (w.n1 == 0 || logits1_) return true;
+    const core::OnDevice on(sh_->tensor->devs[1]);
+    const size_t rows = (size_t) m_.verify_rows();
+    if (cudaMalloc((void**) &logits1_, rows * (size_t) w.n1 * 4) == cudaSuccess) return true;
+    cudaGetLastError();
+    err = "out of memory for the window's logits on the second card";
+    return false;
 }
 
 bool Session::tensor_sync() const { return !sh_ || !sh_->tensor || sh_->tensor->sync(); }
@@ -423,7 +462,7 @@ void Session::tensor_begin(int rank, int rows) {
     tp_broadcast_send(x.x, x.act, rows, E, ts.decode_link[0], stream_);
 }
 
-void Session::tensor_layer(int l, int rank, int rows, bool tree) {
+void Session::tensor_layer(int l, int rank, int rows, bool tree, bool norm1) {
     if (m_.pack().has_stq) {
         // [stq] STQ_PAIR1 dense layer, two cards: qgkv row shard (16 Q + 16 gate + 1 K + 1 V), attention on 16 heads /
         // 1 KV head, attention output K half (fused epilogue prepped) + FP32 all-reduce, gate/up row halves + down K half
@@ -479,10 +518,11 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
         stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows, x.stq, st);
         // [stq] the fused all-reduce + ffn_end (rows <= 2 or over the inbox: the split kernels, as above)
         if (fused_ok) {
+            const bool own_xn = rank == 0 || norm1;
             const float* fe_next_w = l + 1 < g_.n_layers ? m_.layer(l + 1, rank).attn_norm
-                                                         : (rank == 0 ? m_.output_norm() : nullptr);
+                                                         : (own_xn ? (rank == 0 ? m_.output_norm() : ts.window.norm1) : nullptr);
             void* fe_act = l + 1 < g_.n_layers ? (void*) x.act : nullptr;
-            float* fe_xn = (l + 1 == g_.n_layers && rank == 0) ? x.xn : nullptr;
+            float* fe_xn = (l + 1 == g_.n_layers && own_xn) ? x.xn : nullptr;
             basalt::kernels::tp_allreduce_f32_ffn_end_fused(x.mlp, x.x, w.post_ffw, g_.post_eps, fe_next_w,
                                                             g_.rms_eps, fe_act, fe_xn, rows, E, ts.stq_sync[rank], st);
         } else {
@@ -492,8 +532,8 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
             if (l + 1 < g_.n_layers) {
                 fe.next_w = m_.layer(l + 1, rank).attn_norm;
                 fe.act = x.act;
-            } else if (rank == 0) {
-                fe.next_w = m_.output_norm();
+            } else if (rank == 0 || norm1) {
+                fe.next_w = rank == 0 ? m_.output_norm() : ts.window.norm1;
                 fe.xn = x.xn;
             }
             ffn_end(fe, rows, E, st);
@@ -575,8 +615,8 @@ void Session::tensor_layer(int l, int rank, int rows, bool tree) {
     if (l + 1 < g_.n_layers) {
         fe.next_w = m_.layer(l + 1, rank).attn_norm;
         fe.act = x.act;
-    } else if (rank == 0) {
-        fe.next_w = m_.output_norm();
+    } else if (rank == 0 || norm1) {
+        fe.next_w = rank == 0 ? m_.output_norm() : ts.window.norm1;
         fe.xn = x.xn;
     }
     tp_allreduce_ffn_end(fe, rows, E, link, st, down);
@@ -593,6 +633,58 @@ void Session::tensor_head(int rows, int head, float* logits) {
     const Mat& hm = m_.head();
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+}
+
+// A card's words of the head over the last `head` rows, bit for bit as one card scores them all (WindowHead's cut).
+void Session::tensor_head_part(int rank, int rows, int head, float* logits, bool capture) {
+    if (head <= 0) return;
+    TensorShared& ts = *sh_->tensor;
+    Shared& x = rank == 0 ? *x_ : *ts.sh1;
+    const cudaStream_t st = rank == 0 ? stream_ : ts.stream1;
+    const Mat &hm = m_.head(), &h1 = m_.draft_head1();
+    const int E = g_.n_embd;
+    (void) capture;
+    const int64_t r0 = ts.window.first1, skip = r0 - (hm.rows - h1.rows), ld = rank == 0 ? r0 : h1.rows - skip;   // card 1's rows before the cut
+    float* raw = rank == 0 ? x.hraw : ts.head.logits1;
+    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, st);
+    wg::Call c;
+    c.fmt = wg::Format::Nvfp4;
+    c.K = E;
+    if (rank == 0) c.m[0] = {hm.w, r0, hm.scale, raw, ld, hm.w + bk::nvfp4p::scale_offset(hm.rows, hm.K)};
+    else c.m[0] = {h1.w + bk::nvfp4p::scale_offset(skip, h1.K), ld, h1.scale, raw, ld,
+                   h1.w + bk::nvfp4p::scale_offset(h1.rows, h1.K) + bk::nvfp4p::scale_index(skip, 0, h1.K)};
+    c.n = 1;
+    wg::gemm(c, x.act, head, x.ws, st);
+    softcap_rows(raw, ld, head, rank == 0 ? r0 : ts.window.n1, g_.out_mult, g_.softcap, logits, st, rank == 0 ? g_.n_vocab : 0);
+}
+
+int Session::words_needed(const model::DecodeRequest& r) const {
+    if (!m_.tensor() || !logits1_ || whole_for_ > 0 || r.logits || (r.history && r.history_len > 0) || draws_.bias()) return 0;
+    const bk::SamplerParams* p = r.sampling;
+    if (p && (p->allow_mask || p->penalty_last_n > 0)) return 0;
+    if (!p || p->greedy || p->temperature <= 0.f) return 1;
+    return p->top_k >= 1 && p->top_k <= bk::kSamplerNarrowMax ? p->top_k : 0;
+}
+
+bool Session::whole_rows(int row0, int n) {
+    if (words_ == 0 || !logits1_) return true;
+    const WindowHead& w = sh_->tensor->window;
+    const size_t bytes = (size_t) w.n1 * 4;
+    for (int t = row0; t < row0 + n; ++t) {
+        if (whole_[t]) continue;
+        {
+            const core::OnDevice on(sh_->tensor->devs[1]);
+            const cudaStream_t s1 = sh_->tensor->stream1;
+            if (cudaMemcpyAsync(w.row_h, logits1_ + (size_t) row1_[t] * w.n1, bytes, cudaMemcpyDeviceToHost, s1) != cudaSuccess ||
+                cudaStreamSynchronize(s1) != cudaSuccess)
+                return false;
+        }
+        if (cudaMemcpyAsync(logits_ + (size_t) t * g_.n_vocab + w.first1, w.row_h, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+            cudaStreamSynchronize(stream_) != cudaSuccess)
+            return false;
+        whole_[t] = true;
+    }
+    return true;
 }
 
 // The drafts' head over `rows` packed bf16 rows on both cards, into ts.head.parts: each card's product and its rows' chunks,
@@ -646,6 +738,9 @@ void Session::tensor_draft_head(const void* packed, int rows, float* logits, cud
 // its own copy.
 bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree) {
     TensorShared& ts = *sh_->tensor;
+    const int words = head > 0 && ts.window.n1 > 0 ? (view_ ? ts.window.words : words_) : 0;
+    float* logits1 = words > 0 ? (view_ ? ts.window.blog1 : logits1_) : nullptr;
+    if (words > 0) shape |= 1ull << 39;
     if (*ts.err_host != 0) {
         err = "tensor-parallel peer synchronization timed out";
         return false;
@@ -661,7 +756,7 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
         const bk::PdlScope pdl(true, first);
         f(r);
     };
-    if (ts.loaded.insert(view_ ? 1ull << 63 | (uint64_t) rows : shape).second) {   // kernels no window has run
+    if (ts.loaded.insert(view_ ? 1ull << 63 | (uint64_t) rows | (words > 0 ? 1ull << 39 : 0) : shape).second) {   // kernels no window has run
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) {
             err = "a card's stream failed before a window of new kernels";
             return false;
@@ -673,16 +768,32 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
             if (!load.begin(st, err)) return false;
             run(r, true, [&](int) { tensor_begin(r, rows); });
             run(r, false, [&](int) {
-                for (int l = 0; l < g_.n_layers; ++l) tensor_layer(l, r, rows, tree);
-                if (r == 0) tensor_head(rows, head, logits);
+                for (int l = 0; l < g_.n_layers; ++l) tensor_layer(l, r, rows, tree, words > 0);
+                if (words > 0) tensor_head_part(r, rows, head, r == 0 ? logits : logits1, true);
+                else if (r == 0) tensor_head(rows, head, logits);
             });
             if (!load.end(st, err)) return false;
         }
     }
     for (int r = kTensorCards - 1; r >= 0; --r) run(r, true, [&](int) { tensor_begin(r, rows); });
     for (int l = 0; l < g_.n_layers; ++l)
-        for (int r = kTensorCards - 1; r >= 0; --r) run(r, false, [&](int) { tensor_layer(l, r, rows, tree); });
-    run(0, false, [&](int) { tensor_head(rows, head, logits); });
+        for (int r = kTensorCards - 1; r >= 0; --r) run(r, false, [&](int) { tensor_layer(l, r, rows, tree, words > 0); });
+    if (words == 0) {
+        run(0, false, [&](int) { tensor_head(rows, head, logits); });
+        return check(err);
+    }
+    WindowHead& w = ts.window;
+    run(1, false, [&](int) { tensor_head_part(1, rows, head, logits1, false); });
+    {
+        const core::OnDevice on(ts.devs[1]);
+        cudaStreamWaitEvent(ts.stream1, w.placed, 0);   // (the window before this one has read its words)
+        bk::first_words(logits1, head, (int) w.n1, (int) w.first1, words, w.words_h, ts.stream1);
+        cudaEventRecord(w.listed, ts.stream1);
+    }
+    run(0, false, [&](int) { tensor_head_part(0, rows, head, logits, false); });
+    cudaStreamWaitEvent(stream_, w.listed, 0);
+    bk::place_words(w.words_h, head, words, (int) w.first1, g_.n_vocab, logits, stream_);
+    cudaEventRecord(w.placed, stream_);
     return check(err);
 }
 

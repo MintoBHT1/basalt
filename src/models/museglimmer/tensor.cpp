@@ -72,6 +72,14 @@ uint64_t draft_head_bytes1(const Geometry& g, int rows) {
            core::cuda_malloc_bytes(R * chunks * (uint64_t) kernels::logprob_part_floats(g.draft.top_k) * 4);
 }
 
+uint64_t window_head_bytes1(const Geometry& g, int sessions, int rows) {
+    const int64_t r0 = draft_head_rows0(g);
+    if (r0 == 0) return 0;
+    const uint64_t row = (uint64_t) (g.n_vocab - r0) * 4;   // (at most: the cut lies at r0 or after it)
+    return core::cuda_malloc_bytes((uint64_t) g.n_embd * 4) + (sessions > 1 ? core::cuda_malloc_bytes((uint64_t) kBatchRows * row) : 0) +
+           (uint64_t) std::max(sessions, 1) * core::cuda_malloc_bytes((uint64_t) rows * row);
+}
+
 const char* tensor_refusal(const Pack& pack, bool kv_host_vmm) {
     if (pack.stq_drafter()) return "gpu-mode tensor: a pack with an STQ_PAIR1 drafter runs on one card or split mode";
     if (pack.mx8) return "gpu-mode tensor: 8-bit (MXFP8) packs run on one card or split mode";
@@ -511,7 +519,7 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
         const uint64_t own = lane_bytes(g, has_drafter()) +
                              (c == 0 ? main_shared_bytes(g, 0, kv_, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, rows) + kSessionOwn
                                      : later_card_bytes(g, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, wr, 0, 0, 0) + kCardSlack +
-                                           (has_drafter() ? draft_head_bytes1(g, wr) : 0));
+                                           (has_drafter() ? draft_head_bytes1(g, wr) + window_head_bytes1(g, n_sess, rows) : 0));
         const uint64_t need = own + spare + shape.plan.conv(want);
         if (need > free_b) {
             const std::string& label = flags_.gpus.cards[(size_t) c].label;
@@ -620,7 +628,7 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter) : kSplitMargin;
         c.workspace = lane_bytes(g, drafter) + (i == 0 ? main_shared_bytes(g, 0, kv, n_sess, drafter, pack.stq_trunk(), pack.mx8, rows)
                                                       : later_card_bytes(g, n_sess, drafter, pack.stq_trunk(), pack.mx8, wr, 0, 0, 0) +
-                                                            (drafter ? draft_head_bytes1(g, wr) : 0));
+                                                            (drafter ? draft_head_bytes1(g, wr) + window_head_bytes1(g, n_sess, rows) : 0));
         core::KvFloorShape shape = kv_floor_shape(pack, kv, want, n_sess, drafter, rows, gran, 0, g.n_layers, i == 0, false, -1,
                                                   g.n_kv / 2);
         shape.label = "CUDA" + std::to_string(c.device);

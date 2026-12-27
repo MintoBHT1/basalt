@@ -508,6 +508,30 @@ int64_t early_rows(const Call& c) {
     return before / p.ks * 128;
 }
 
+int64_t cut_rows(const Call& c, int64_t from) {
+    if (c.fmt != Format::Nvfp4 || c.n != 1 || c.epi != Epilogue::Store) return 0;
+    const Plan p = plan_for(c);
+    const int64_t round = (int64_t) resident(*p.k) * 128;   // whole rounds of tiles
+    if (c.rounds) {
+        const int64_t at = (from + round - 1) / round * round;
+        if (at <= 0 || at > p.whole || at >= c.m[0].rows) return 0;
+        Call a = c, b = c;
+        a.m[0].rows = at, b.m[0].rows = c.m[0].rows - at;
+        const Plan pa = plan_for(a), pb = plan_for(b);
+        const bool same = pa.whole == at && pb.whole == p.whole - at && (pb.whole == b.m[0].rows || pb.ks == p.ks);
+        return same ? at : 0;
+    }
+    // without rounds every tile streams the whole K in p.ks slices: a row's sums depend only on those slices, so both
+    // parts keep the whole matrix's bits when each plans the same slices as it (a cut on tile boundaries)
+    const int64_t start = std::max<int64_t>(1, (from + round - 1) / round * round);
+    for (int64_t at = start; at < c.m[0].rows; at += round) {
+        Call a = c, b = c;
+        a.m[0].rows = at, b.m[0].rows = c.m[0].rows - at;
+        if (plan_for(a).ks == p.ks && plan_for(b).ks == p.ks) return at;
+    }
+    return 0;
+}
+
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
     const int groups = (T + kRows - 1) / kRows;
