@@ -120,10 +120,12 @@ struct TensorShared {
     /// [stq] model-agnostic two-card FP32 all-reduce pair (basalt/kernels/tp_allreduce.hpp: P2P or mapped host memory).
     basalt::kernels::TpSync stq_sync[kTensorCards];
     bool stq_sync_ready = false;
-    void* stq_prompt_pool[kTensorCards] = {};///< [stq] private STQ prompt scratch per card
-    basalt::kernels::StqPromptScratch stq_prompt_sc[kTensorCards];
-    void* stq_stage = nullptr;               ///< [stq] page-locked [chunk_rows][E] fp32 staging for prompt chunks
-    cudaEvent_t stq_ev[2] = {nullptr, nullptr};
+    /// [stq] one packed prompt all-reduce pair and one STQ scratch/staging per lane and card: two chunks can be in flight.
+    basalt::kernels::TpSync stq_prompt_sync[2][kTensorCards];
+    void* stq_prompt_pool[2][kTensorCards] = {};
+    basalt::kernels::StqPromptScratch stq_prompt_sc[2][kTensorCards];
+    void* stq_stage[2] = {};                 ///< [stq] page-locked [chunk_rows][E] fp32 staging for prompt chunks
+    cudaEvent_t stq_ev[2][2] = {};           ///< [lane][0]: rows left card 0; [lane][1]: card 1 has taken them
     bool p2p = false;                        ///< the cards write each other's memory
     std::set<uint64_t> loaded;               ///< the sets of kernels the windows so far have put on the cards (tensor_window)
     /// Two chunks of a long read run at once: lane 0 on the sessions' own prompt paths and streams, lane 1 on these.

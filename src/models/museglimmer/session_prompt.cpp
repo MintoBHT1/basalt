@@ -523,7 +523,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);
         try {
-            if (m_.tensor()) tensor_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            if (m_.tensor()) tensor_prompt(nullptr, rows + (size_t) t0 * E, n, at, 0, ds_ != nullptr, false);
             else if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
             if (ds_ && !m_.tensor()) sh_->prompt.draft_commit(*ds_, n, at, stream_);   // (tensor_prompt commits its own)

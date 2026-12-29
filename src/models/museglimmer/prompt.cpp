@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <stdexcept>
 #include <string>
 
@@ -721,11 +722,15 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
 // [stq] [tensor] one card's half of an STQ_PAIR1 prompt chunk. Every product runs on this card's shard: qgkv rows
 // (16 Q + 16 gate + 1 K + 1 V), attention on 16 heads / 1 KV head over this card's caches, o K half (the heads' 2048
 // columns), gate/up row halves (F/2 channels, the same interval as down's K half) and down K half. The two partial
-// sums ([rows][E] FP32) cross through tp_allreduce_f32 on `sync[rank]`; every other buffer (x_, tmp_, qg_, mlp_, att_)
+// sums ([rows][E] FP32) cross packed and sliced on `sync[rank]`; every other buffer (x_, tmp_, qg_, mlp_, att_)
 // keeps the full single-card layout, and the gate/up SwiGLU output is sliced to fit the idle qg_ plane.
+// `produce` computes each slice's local GEMM just before that slice packs and crosses, so the first slices travel
+// while the later ones are still being produced. `before_read` / `read` keep this chunk's KV writes behind the
+// previous chunk's attention read of the same layer on the other lane; `kv_only` ends the last layer at its K/V.
 void PromptPath::forward_stq_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
                                 cudaStream_t st, const basalt::kernels::TpSync* sync,
-                                const basalt::kernels::StqPromptScratch& sc, bool taps) {
+                                const basalt::kernels::StqPromptScratch& sc, bool taps, bool kv_only,
+                                const std::vector<cudaEvent_t>& before_read, std::vector<cudaEvent_t>& read) {
     basalt::kernels::StqPromptScratch lsc = sc;
     lsc.spare = nullptr;
     lsc.spare_bytes = 0;
@@ -740,9 +745,9 @@ void PromptPath::forward_stq_tp(int rank, int rows, int64_t pos0, const int32_t*
     const int n_layers = g.n_layers;
     // 12-bit packed partial sum (25/16 bytes per element), pipelined over slices; `att_` is dead after attention and
     // doubles as the BF16 sum destination before converting back to FP32 in `mlp_`.
-    const auto packed_sum = [&]() {
+    const auto packed_sum = [&](const std::function<void(int r0, int nr)>& produce) {
         const basalt::kernels::TpSliced p = basalt::kernels::tp_packed_begin(
-            mlp_, reinterpret_cast<uint16_t*>(att_), rows, E, sync[rank], st);
+            mlp_, reinterpret_cast<uint16_t*>(att_), rows, E, sync[rank], st, produce);
         for (int s = 0; s < p.slices; ++s) {
             int r0 = 0, nr = 0;
             basalt::kernels::tp_sliced_rows(p, s, r0, nr);
@@ -752,6 +757,9 @@ void PromptPath::forward_stq_tp(int rank, int rows, int64_t pos0, const int32_t*
         basalt::kernels::tp_packed_end(p, sync[rank], st);
     };
     if (rows <= 0 || n_layers <= 0) return;
+    // #3687: no row reads the last layer's output of a chunk that has more chunks before the read's stop, unless
+    // a drafter tap follows it. That layer ends at its keys and values; its residual is not the final one.
+    const bool cut_last = kv_only && !(taps && tap_after(n_layers - 1));
     stq_rms_norm_f32(x_, m.layer(0, rank).attn_norm, g.rms_eps, rows, E, tmp_, st);
     // The gate/up SwiGLU output (h) lives at qp_ (dead after attention) in row slices sized so that it never reaches
     // hi_down inside the STQ scratch pool; the down product reads h at qp_ and writes its hi_down prep beyond it.
@@ -759,7 +767,9 @@ void PromptPath::forward_stq_tp(int rank, int rows, int64_t pos0, const int32_t*
     const int64_t h_room = ((2 * (int64_t) cap() * max_e * 2) + 255) & ~(int64_t) 255;
     const int64_t h_rows_max = std::max<int64_t>(1, h_room / (F_l * 4));
     const int slice = (int) std::min<int64_t>(rows, h_rows_max);
+    float* const h = qp_;
     for (int l = 0; l < n_layers; ++l) {
+        if (!before_read.empty()) cudaStreamWaitEvent(st, before_read[(size_t) l], 0);
         const LayerWeights& w = m.layer(l, rank);
         const LayerShape& s = w.sh;
         stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, lsc, st);
@@ -771,24 +781,31 @@ void PromptPath::forward_stq_tp(int rank, int rows, int64_t pos0, const int32_t*
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
+        if (cut_last && l + 1 == n_layers) {
+            if (!read.empty()) cudaEventRecord(read[(size_t) l], st);
+            return;
+        }
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l);
         a.kv = caches[(size_t) l];
         a.out = att_;
         attn_prompt(a, rows, st);
+        if (!read.empty()) cudaEventRecord(read[(size_t) l], st);
         // attention output: this card's K half (2048) of the o input -> partial [rows][E] in mlp_ -> all-reduce -> norm
-        stq_prompt_gemm(dense_of(w.stq_o), att_, false, mlp_, E, rows, lsc, st);
-        packed_sum();
+        packed_sum([&](int r0, int nr) {
+            stq_prompt_gemm(dense_of(w.stq_o), att_ + (size_t) r0 * qd, false, mlp_ + (size_t) r0 * E, E, nr, lsc, st);
+        });
         add_norm(x_, mlp_, w.post_attn, g.post_eps, rows, E, st);
         // MLP: ffn norm -> gate/up row halves + SwiGLU in row slices (h in the idle qg_ plane) -> down K half
         stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
-        float* const h = qp_;
-        for (int t0 = 0; t0 < rows; t0 += slice) {
-            const int nr = std::min(slice, rows - t0);
-            basalt::kernels::stq_prompt_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), tmp_ + (size_t) t0 * E, false, h, nullptr, nr, lsc, st);
-            stq_prompt_gemm(dense_of(w.stq_down), h, false, mlp_ + (size_t) t0 * E, E, nr, lsc, st);
-        }
-        packed_sum();
+        packed_sum([&](int r0, int nr) {
+            for (int t0 = r0; t0 < r0 + nr; t0 += slice) {
+                const int m = std::min(slice, r0 + nr - t0);
+                basalt::kernels::stq_prompt_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), tmp_ + (size_t) t0 * E, false, h,
+                                                   nullptr, m, lsc, st);
+                stq_prompt_gemm(dense_of(w.stq_down), h, false, mlp_ + (size_t) t0 * E, E, m, lsc, st);
+            }
+        });
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         if (l + 1 < n_layers) fe.next_w = m.layer(l + 1, rank).attn_norm, fe.xn = tmp_;

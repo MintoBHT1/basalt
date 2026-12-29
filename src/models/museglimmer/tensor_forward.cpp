@@ -98,17 +98,23 @@ TensorShared::~TensorShared() {
         if (gen_dev[1]) cudaFree(gen_dev[1]);
         if (inbox[1]) cudaFree(inbox[1]);
     }
-    for (int r = 0; r < kTensorCards; ++r) {
-        if (stq_prompt_pool[r]) {
-            const core::OnDevice on(devs[r]);
-            cudaFree(stq_prompt_pool[r]);
-            stq_prompt_pool[r] = nullptr;
+    for (int k = 0; k < 2; ++k) {
+        for (int r = 0; r < kTensorCards; ++r) {
+            if (stq_prompt_pool[k][r]) {
+                const core::OnDevice on(devs[r]);
+                cudaFree(stq_prompt_pool[k][r]);
+                stq_prompt_pool[k][r] = nullptr;
+            }
         }
+        tp_sync_free(stq_prompt_sync[k]);
+        if (stq_stage[k]) cudaFreeHost(stq_stage[k]);
+        for (int r = 0; r < kTensorCards; ++r)
+            if (stq_ev[k][r]) {
+                const core::OnDevice on(devs[r]);
+                cudaEventDestroy(stq_ev[k][r]);
+            }
     }
     if (host_slab) cudaFreeHost(host_slab);
-    if (stq_stage) cudaFreeHost(stq_stage);
-    for (cudaEvent_t e : stq_ev)
-        if (e) cudaEventDestroy(e);
 }
 
 bool TensorShared::sync() const {
@@ -329,40 +335,55 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             err = lerr.empty() ? "cannot choose the STQ tensor-parallel link" : lerr;
             return false;
         }
-        // decode: plain FP32 allreduce (small); prompt: 12-bit packed rows (25/16 bytes per element) in slices
+        // decode: plain FP32 allreduce (small); each prompt lane: 12-bit packed rows (25/16 bytes per element) in slices
         const int max_rows = std::max({rows, kBatchRows, 2 * kRows});
         const int64_t max_elems = (int64_t) max_rows * (int64_t) E;
         const int64_t sliced_elems = (int64_t) chunk_rows(m.geo()) * (int64_t) E;
-        if (!basalt::kernels::tp_sync_alloc(stq_sync, devs[0], devs[1], (int) max_elems, sliced_elems, link, lerr, false, true)) {
+        if (!basalt::kernels::tp_sync_alloc(stq_sync, devs[0], devs[1], (int) max_elems, 0, link, lerr, false, false)) {
             err = lerr.empty() ? "cannot allocate the STQ tensor-parallel all-reduce buffers" : lerr;
             return false;
         }
+        for (int k = 0; k < 2; ++k)
+            if (!basalt::kernels::tp_sync_alloc(stq_prompt_sync[k], devs[0], devs[1], 0, sliced_elems, link, lerr, false, true)) {
+                err = lerr.empty() ? "cannot allocate the STQ tensor-parallel prompt buffers" : lerr;
+                return false;
+            }
         stq_sync_ready = true;
         basalt::log::info("basalt museglimmer", "gpu-mode tensor: STQ all-reduce over %s, %d FP32 decode / %lld packed prompt values",
                           basalt::kernels::tp_link_name(link), (int) max_elems, (long long) sliced_elems);
     }
-    if (m.pack().has_stq) {   // [stq] private STQ prompt scratch per card: no aliasing with qp_/qg_/att_/mlp_
+    if (m.pack().has_stq) {   // [stq] private STQ prompt scratch per lane and card: no aliasing with qp_/qg_/att_/mlp_
         const int C = chunk_rows(m.geo());
         const int64_t max_e = std::max<int64_t>(m.geo().n_embd, (int64_t) m.geo().n_head * m.geo().hd);
         const size_t bytes = basalt::kernels::stq_prompt_scratch_bytes(C, max_e, m.geo().n_ff);
-        for (int r = 0; r < kTensorCards; ++r) {
-            const core::OnDevice on(devs[r]);
-            if (cudaMalloc(&stq_prompt_pool[r], bytes) != cudaSuccess) {
-                cudaGetLastError();
-                err = "out of device memory for the STQ prompt scratch";
-                return false;
+        for (int k = 0; k < 2; ++k) {
+            for (int r = 0; r < kTensorCards; ++r) {
+                const core::OnDevice on(devs[r]);
+                if (cudaMalloc(&stq_prompt_pool[k][r], bytes) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "out of device memory for the STQ prompt scratch";
+                    return false;
+                }
+                basalt::kernels::stq_prompt_scratch_init(stq_prompt_sc[k][r], stq_prompt_pool[k][r], C, (int) max_e, m.geo().n_ff);
             }
-            basalt::kernels::stq_prompt_scratch_init(stq_prompt_sc[r], stq_prompt_pool[r], C, (int) max_e, m.geo().n_ff);
         }
     }
-    if (m.pack().has_stq) {   // [stq] page-locked staging for the prompt chunks' rows and the picture rows
+    if (m.pack().has_stq) {   // [stq] page-locked staging for each lane's prompt chunks and picture rows
         const size_t bytes = (size_t) chunk_rows(m.geo()) * (size_t) E * sizeof(float);
-        if (cudaHostAlloc(&stq_stage, bytes, cudaHostAllocPortable) != cudaSuccess ||
-            cudaEventCreateWithFlags(&stq_ev[0], cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&stq_ev[1], cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            err = "out of page-locked memory for the STQ prompt staging";
-            return false;
+        for (int k = 0; k < 2; ++k) {
+            if (cudaHostAlloc(&stq_stage[k], bytes, cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();
+                err = "out of page-locked memory for the STQ prompt staging";
+                return false;
+            }
+            for (int r = 0; r < kTensorCards; ++r) {
+                const core::OnDevice on(devs[r]);   // an event belongs to the card whose stream records it
+                if (cudaEventCreateWithFlags(&stq_ev[k][r], cudaEventDisableTiming) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "cannot create the STQ prompt staging events";
+                    return false;
+                }
+            }
         }
     }
     basalt::log::info("basalt museglimmer", "gpu-mode tensor: CUDA%d and CUDA%d link over %s", devs[0], devs[1],
@@ -801,9 +822,79 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
 // its last product reads, a sixth of a partial sum's bytes, and both cards run that product over all the heads; the MLP's
 // partial sums cross packed. The chunk before it on the other lane has written and read a layer's cells before this one writes
 // them (PromptLane::read), so two chunks can be in flight.
+// [stq] one prompt chunk on lane `k`: card 0 embeds the tokens (or stages a picture's rows), the rows cross to card 1
+// through lane k's page-locked memory, then a host thread per card runs the chunk's layers over its STQ shards; the O and
+// down partial sums cross packed and sliced (produce while the previous slice crosses, tp_packed_begin's `produce`). The chunk
+// before it on the other lane has written and read a layer's cells before this one writes them (PromptLane::read), so two
+// chunks can be in flight. `drafted` / `kv_only` are #3687's skips, as in tensor_prompt.
+void Session::tensor_prompt_stq(const int32_t* tokens, const float* pic, int n, int64_t pos0, int k, bool drafted, bool kv_only) {
+    TensorShared& ts = *sh_->tensor;
+    if (*ts.err_host != 0) throw std::runtime_error("tensor-parallel peer synchronization timed out");
+    if (n <= 0) return;
+    if ((int64_t) n > chunk_rows(g_)) throw std::runtime_error("museglimmer tensor-prompt: chunk wider than chunk_rows");
+    PromptLane& a = ts.lanes[k];
+    const PromptLane& before = ts.lanes[1 - k];
+    if (k == 0) { a.path[0] = &sh_->prompt; a.stream[0] = stream_; }
+    const int E = g_.n_embd;
+    PromptPath* const p[kTensorCards] = {a.path[0], a.path[1]};
+    const cudaStream_t st[kTensorCards] = {a.stream[0], a.stream[1]};
+    const std::vector<SegKv>* const caches[kTensorCards] = {&caches_, &tensor_caches_};
+    const int32_t* pos[kTensorCards] = {nullptr, nullptr};
+    {
+        const core::OnDevice on(ts.devs[0]);
+        pos[0] = tokens ? p[0]->tensor_embed(tokens, n, pos0, st[0]) : p[0]->tensor_picture(pic, n, pos0, st[0]);
+    }
+    {
+        const core::OnDevice on(ts.devs[1]);
+        pos[1] = p[1]->positions(n, pos0, st[1]);
+    }
+    {
+        const core::OnDevice on(ts.devs[0]);
+        cudaError_t e = cudaMemcpyAsync(ts.stq_stage[k], p[0]->x_rows(), (size_t) n * (size_t) E * 4, cudaMemcpyDeviceToHost, st[0]);
+        if (e != cudaSuccess) throw std::runtime_error(std::string("museglimmer tensor-prompt: cannot stage the chunk rows: ") + cudaGetErrorString(e));
+        e = cudaEventRecord(ts.stq_ev[k][0], st[0]);
+        if (e != cudaSuccess) throw std::runtime_error(std::string("museglimmer tensor-prompt: cannot record the staged rows: ") + cudaGetErrorString(e));
+    }
+    {
+        const core::OnDevice on(ts.devs[1]);
+        cudaError_t e = cudaStreamWaitEvent(st[1], ts.stq_ev[k][0], 0);
+        if (e != cudaSuccess) throw std::runtime_error(std::string("museglimmer tensor-prompt: cannot wait for the staged rows: ") + cudaGetErrorString(e));
+        e = cudaMemcpyAsync(p[1]->x_rows(), ts.stq_stage[k], (size_t) n * (size_t) E * 4, cudaMemcpyHostToDevice, st[1]);
+        if (e != cudaSuccess) throw std::runtime_error(std::string("museglimmer tensor-prompt: cannot copy the chunk rows: ") + cudaGetErrorString(e));
+        e = cudaEventRecord(ts.stq_ev[k][1], st[1]);
+        if (e != cudaSuccess) throw std::runtime_error(std::string("museglimmer tensor-prompt: cannot record the copied rows: ") + cudaGetErrorString(e));
+    }
+    const bool taps = drafted && ds_ && m_.has_drafter();
+    std::exception_ptr err1 = nullptr;
+    std::thread th([&] {
+        try {
+            const core::OnDevice on(ts.devs[1]);
+            p[1]->forward_stq_tp(1, n, pos0, pos[1], *caches[1], st[1], ts.stq_prompt_sync[k], ts.stq_prompt_sc[k][1],
+                                 false, kv_only, before.read[1], a.read[1]);
+        } catch (...) { err1 = std::current_exception(); }
+    });
+    std::exception_ptr err0 = nullptr;
+    try {
+        const core::OnDevice on(ts.devs[0]);
+        p[0]->forward_stq_tp(0, n, pos0, pos[0], *caches[0], st[0], ts.stq_prompt_sync[k], ts.stq_prompt_sc[k][0],
+                             taps, kv_only, before.read[0], a.read[0]);
+    } catch (...) { err0 = std::current_exception(); }
+    th.join();
+    if (err0) std::rethrow_exception(err0);
+    if (err1) std::rethrow_exception(err1);
+    if (taps) {   // card 0's drafter rings from the chunk's taps; lane 1 follows lane 0's commit
+        if (cudaStreamWaitEvent(st[0], before.committed, 0) != cudaSuccess)
+            throw std::runtime_error("museglimmer tensor-prompt: cannot order the drafter's commit");
+        const core::OnDevice on(ts.devs[0]);
+        p[0]->draft_commit(*ds_, n, pos0, st[0]);
+        if (cudaEventRecord(a.committed, st[0]) != cudaSuccess)
+            throw std::runtime_error("museglimmer tensor-prompt: the drafter's commit failed");
+    }
+}
+
 void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, int k, bool drafted, bool kv_only) {
-    if (m_.pack().has_stq) {   // [stq] synchronous two-thread STQ prompt chunk (O and down partial sums cross on tp_allreduce)
-        tensor_prompt_stq(tokens, pic, n, pos0);
+    if (m_.pack().has_stq) {   // [stq] two lanes in flight; O and down partial sums cross packed, sliced, while producing
+        tensor_prompt_stq(tokens, pic, n, pos0, k, drafted, kv_only);
         return;
     }
     TensorShared& ts = *sh_->tensor;

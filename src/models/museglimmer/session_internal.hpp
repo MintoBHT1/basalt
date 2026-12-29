@@ -394,10 +394,8 @@ private:
     bool whole_rows(int row0, int n);
     void tensor_draft_head(const void* packed, int rows, float* logits, cudaStream_t s);
     bool tensor_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree = false);
-    /// `drafted`, `kv_only`: as split_prompt takes them.
-    void tensor_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int lane = 0, bool drafted = true,
-                       bool kv_only = false);
-    void tensor_prompt_stq(const int32_t* tokens, const float* rows, int n, int64_t pos0);
+    void tensor_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int k, bool drafted, bool kv_only);
+    void tensor_prompt_stq(const int32_t* tokens, const float* rows, int n, int64_t pos0, int k, bool drafted, bool kv_only);
     int tensor_read(const model::PrefillRequest& r, int t0);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold

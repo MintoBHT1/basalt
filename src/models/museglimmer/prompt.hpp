@@ -97,8 +97,11 @@ public:
                  bool paced, int adapter = -1, bool taps = true, bool kv_only = false);
     // [stq] [tensor] one card's half of an STQ_PAIR1 prompt chunk: qgkv row shard, this card's 16 heads / 1 KV head,
     // attention output K half and down K half (each partial [rows][E] FP32 crossing via `sync[rank]`), 16-channel MLP.
+    // `before_read` / `read` order a layer's KV writes against the earlier chunk on the other lane (PromptLane::read);
+    // `kv_only` is #3687's skip of the last layer's work whose rows no later row reads.
     void forward_stq_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                        const basalt::kernels::TpSync* sync, const basalt::kernels::StqPromptScratch& sc, bool taps);
+                        const basalt::kernels::TpSync* sync, const basalt::kernels::StqPromptScratch& sc, bool taps,
+                        bool kv_only, const std::vector<cudaEvent_t>& before_read, std::vector<cudaEvent_t>& read);
     float* x_rows() const { return x_; }       ///< the residual rows [chunk][E] (fp32)
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [chunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
