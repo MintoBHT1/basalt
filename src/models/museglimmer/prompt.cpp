@@ -764,7 +764,7 @@ void PromptPath::forward_stq_tp(int rank, int rows, int64_t pos0, const int32_t*
     // The gate/up SwiGLU output (h) lives at qp_ (dead after attention) in row slices sized so that it never reaches
     // hi_down inside the STQ scratch pool; the down product reads h at qp_ and writes its hi_down prep beyond it.
     const int64_t max_e = std::max<int64_t>(E, qd_full);
-    const int64_t h_room = ((2 * (int64_t) cap() * max_e * 2) + 255) & ~(int64_t) 255;
+    const int64_t h_room = ((2 * (int64_t) g.chunk * max_e * 2) + 255) & ~(int64_t) 255;
     const int64_t h_rows_max = std::max<int64_t>(1, h_room / (F_l * 4));
     const int slice = (int) std::min<int64_t>(rows, h_rows_max);
     float* const h = qp_;

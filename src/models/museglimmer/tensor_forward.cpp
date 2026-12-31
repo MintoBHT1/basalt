@@ -338,7 +338,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         // decode: plain FP32 allreduce (small); each prompt lane: 12-bit packed rows (25/16 bytes per element) in slices
         const int max_rows = std::max({rows, kBatchRows, 2 * kRows});
         const int64_t max_elems = (int64_t) max_rows * (int64_t) E;
-        const int64_t sliced_elems = (int64_t) chunk_rows(m.geo()) * (int64_t) E;
+        const int64_t sliced_elems = (int64_t) m.geo().chunk * (int64_t) E;
         if (!basalt::kernels::tp_sync_alloc(stq_sync, devs[0], devs[1], (int) max_elems, 0, link, lerr, false, false)) {
             err = lerr.empty() ? "cannot allocate the STQ tensor-parallel all-reduce buffers" : lerr;
             return false;
@@ -353,7 +353,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
                           basalt::kernels::tp_link_name(link), (int) max_elems, (long long) sliced_elems);
     }
     if (m.pack().has_stq) {   // [stq] private STQ prompt scratch per lane and card: no aliasing with qp_/qg_/att_/mlp_
-        const int C = chunk_rows(m.geo());
+        const int C = m.geo().chunk;
         const int64_t max_e = std::max<int64_t>(m.geo().n_embd, (int64_t) m.geo().n_head * m.geo().hd);
         const size_t bytes = basalt::kernels::stq_prompt_scratch_bytes(C, max_e, m.geo().n_ff);
         for (int k = 0; k < 2; ++k) {
@@ -369,7 +369,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         }
     }
     if (m.pack().has_stq) {   // [stq] page-locked staging for each lane's prompt chunks and picture rows
-        const size_t bytes = (size_t) chunk_rows(m.geo()) * (size_t) E * sizeof(float);
+        const size_t bytes = (size_t) m.geo().chunk * (size_t) E * sizeof(float);
         for (int k = 0; k < 2; ++k) {
             if (cudaHostAlloc(&stq_stage[k], bytes, cudaHostAllocPortable) != cudaSuccess) {
                 cudaGetLastError();
@@ -831,7 +831,7 @@ void Session::tensor_prompt_stq(const int32_t* tokens, const float* pic, int n, 
     TensorShared& ts = *sh_->tensor;
     if (*ts.err_host != 0) throw std::runtime_error("tensor-parallel peer synchronization timed out");
     if (n <= 0) return;
-    if ((int64_t) n > chunk_rows(g_)) throw std::runtime_error("museglimmer tensor-prompt: chunk wider than chunk_rows");
+    if ((int64_t) n > g_.chunk) throw std::runtime_error("museglimmer tensor-prompt: chunk wider than chunk_rows");
     PromptLane& a = ts.lanes[k];
     const PromptLane& before = ts.lanes[1 - k];
     if (k == 0) { a.path[0] = &sh_->prompt; a.stream[0] = stream_; }
