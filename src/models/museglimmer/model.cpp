@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::museglimmer {
@@ -165,6 +166,7 @@ const uint8_t* MuseGlimmerModel::matrix_data(const TensorRef& t, core::LoadPlan&
     it.bytes = t.bytes;
     void* dp = nullptr;
     if (host) {
+        const core::OnDevice on(load_dev_);
         void* hp = nullptr;
         if (cudaHostAlloc(&hp, t.bytes, cudaHostAllocMapped) != cudaSuccess || !hp) {
             err = "out of pinned host memory loading " + t.name;
@@ -366,10 +368,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
     // Keep token_embd in mapped pinned host RAM on single-card loads whose weights + workspace + one conversation exceed free VRAM.
+    // Tensor mode opts into the same bit-exact mapped-host table with BASALT_MUSE_TENSOR_EMBD_HOST=1 to trade a small
+    // embedding gather for more KV capacity on the main card (only rank 0 ever reads token_embd).
+    const char* tensor_embd_env = std::getenv("BASALT_MUSE_TENSOR_EMBD_HOST");
+    const bool tensor_embd_host = tensor_ && tensor_embd_env && *tensor_embd_env && std::strcmp(tensor_embd_env, "0") != 0;
     SingleCardPlacement placement;
     bool defer_embd = false;
     std::optional<uint64_t> host_pinnable;
-    if (!cut_.split() && !tensor_) {
+    if (!cut_.split() && (!tensor_ || tensor_embd_host)) {
         size_t free_b0 = 0, total_b0 = 0;
         const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b0, &total_b0);
         if (mem_err != cudaSuccess) {
@@ -378,11 +384,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                               cudaGetErrorString(mem_err));
         }
         host_pinnable = platform::known_pinnable_memory();
-        placement =
-            kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
-                    : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
+        if (tensor_embd_host) {
+            const TensorRef* te = pack_.find("token_embd.weight");
+            if (te && (!host_pinnable || *host_pinnable >= te->bytes)) placement.map_embd_host = true;
+            else basalt::log::warn("basalt museglimmer", "BASALT_MUSE_TENSOR_EMBD_HOST ignored: not enough pinnable host RAM");
+        } else {
+            placement =
+                kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
+                        : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
+        }
         // With device KV, `auto` included, leave a resident input table until the other allocations reveal the actual remaining VRAM.
-        defer_embd = (kv_auto || !req.kv_host_vmm) && mem_err == cudaSuccess && !placement.map_embd_host;
+        defer_embd = !tensor_embd_host && (kv_auto || !req.kv_host_vmm) && mem_err == cudaSuccess && !placement.map_embd_host;
     }
 
     // Keep the input first in the file reads even when its allocation comes last.

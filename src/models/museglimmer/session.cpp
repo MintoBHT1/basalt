@@ -3,6 +3,9 @@
 #include "models/museglimmer/session_internal.hpp"
 #include "basalt/core/alloc_granule.hpp"
 
+#include <cmath>
+#include <cstdlib>
+
 namespace basalt::models::museglimmer {
 
 Shared::~Shared() {
@@ -334,8 +337,35 @@ bool Session::init(std::string& err) {
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
     if (ds_ && ok) {
+        // Optional draft-tree proposal shaping (no CUDA kernel, no target-math change):
+        // BASALT_MUSE_TREE_TEMP      overall proposal temperature (default 1/kTreeTemp = 0.6)
+        // BASALT_MUSE_TREE_DEPTH_DECAY  per-depth multiplier decay^p on both terms (default 1)
+        // BASALT_MUSE_TREE_COUPLE    extra multiplier on the coupling term (default 1)
+        // Unset => the exact historical 1/kTreeTemp constant for every node.
+        const auto envf = [](const char* name, float fallback, float lo, float hi) {
+            const char* v = std::getenv(name);
+            if (!v || !*v) return fallback;
+            char* end = nullptr;
+            const float x = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(x)) return fallback;
+            return x < lo ? lo : (x > hi ? hi : x);
+        };
+        const bool shaped = std::getenv("BASALT_MUSE_TREE_TEMP") || std::getenv("BASALT_MUSE_TREE_DEPTH_DECAY") ||
+                            std::getenv("BASALT_MUSE_TREE_COUPLE");
         float sc[2 * kTreeNodes];
-        std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
+        if (!shaped) {
+            std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
+        } else {
+            const float temp = envf("BASALT_MUSE_TREE_TEMP", kTreeTemp, 0.1f, 4.0f);
+            const float decay = envf("BASALT_MUSE_TREE_DEPTH_DECAY", 1.0f, 0.5f, 2.0f);
+            const float couple = envf("BASALT_MUSE_TREE_COUPLE", 1.0f, 0.0f, 4.0f);
+            const float base = 1.0f / temp;
+            float d = 1.0f;
+            for (int p = 0; p < kTreeNodes; ++p, d *= decay) {
+                sc[p] = base * d;
+                sc[kTreeNodes + p] = base * d * couple;
+            }
+        }
         if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }
     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging

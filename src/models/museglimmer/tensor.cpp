@@ -26,6 +26,7 @@
 #include "basalt/program/flag_rules.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -538,9 +539,16 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
     for (const model::KvFloorLaid& l : laid) floor_extras_.push_back(l.extra);
     floor_shape_ = floor_shapes_[0];
     ctx_ = want;
-    basalt::log::info("basalt museglimmer",
-                      "weights: %.2f GiB of %s tensor-sharded across 2 cards; context %lld x %d sessions, %s KV",
-                      (double) weight_bytes_ / (double) (1ull << 30), pack_.has_stq ? "STQ_PAIR1" : "NVFP4", (long long) ctx_, n_sess, kv_name(kv_));
+    if (host_embedding_bytes_ > 0)
+        basalt::log::info("basalt museglimmer",
+                          "weights: %.2f GiB of %s tensor-sharded across 2 cards + %.2f GiB in pinned RAM (token_embd mapped); "
+                          "context %lld x %d sessions, %s KV",
+                          (double) weight_bytes_ / (double) (1ull << 30), pack_.has_stq ? "STQ_PAIR1" : "NVFP4",
+                          (double) host_embedding_bytes_ / (double) (1ull << 30), (long long) ctx_, n_sess, kv_name(kv_));
+    else
+        basalt::log::info("basalt museglimmer",
+                          "weights: %.2f GiB of %s tensor-sharded across 2 cards; context %lld x %d sessions, %s KV",
+                          (double) weight_bytes_ / (double) (1ull << 30), pack_.has_stq ? "STQ_PAIR1" : "NVFP4", (long long) ctx_, n_sess, kv_name(kv_));
     return {};
 }
 
@@ -579,8 +587,11 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         return;
     }
 
+    const char* tensor_embd_env = std::getenv("BASALT_MUSE_TENSOR_EMBD_HOST");
+    const bool embd_host = tensor_embd_env && *tensor_embd_env && std::strcmp(tensor_embd_env, "0") != 0;
     uint64_t sharded_layer_w = 0, replicated_norm_w = 0, main_only_w = 0, draft1_w = 0;
     for (const auto& [name, t] : pack.tensors) {
+        if (embd_host && ask.host_available >= t.bytes && name == "token_embd.weight") continue;   // mapped pinned host RAM instead of card 0
         if (name.starts_with("dflash.")) {
             if (name.find(".ffn_gate.") != std::string::npos || name.find(".ffn_up.") != std::string::npos || name.find(".ffn_down.") != std::string::npos)
                 draft1_w += core::cuda_malloc_bytes(t.bytes / 2);

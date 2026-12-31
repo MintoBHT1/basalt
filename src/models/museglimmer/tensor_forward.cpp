@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
@@ -24,6 +26,57 @@ namespace basalt::models::museglimmer {
 namespace {
 
 constexpr size_t align128(size_t n) { return (n + 127) & ~(size_t) 127; }
+
+// Opt-in per-window CUDA-event stage profiler (BASALT_MUSE_PROFILE=1). Off by default: no events, no extra sync.
+// It separates the two-card layer loop (including cross-card all-reduce) from head/words work, so the cost of
+// tensor-parallel exchange and of the draft/verify split can be measured instead of guessed.
+struct WindowProfile;
+WindowProfile& window_profile();
+
+struct WindowProfile {
+    bool on = false;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr;
+    double layers_ms = 0, head_ms = 0, total_ms = 0;
+    long long windows = 0;
+    WindowProfile() {
+        const char* v = std::getenv("BASALT_MUSE_PROFILE");
+        if (!v || !*v || !std::strcmp(v, "0")) return;
+        on = cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess &&
+             cudaEventCreate(&ev2) == cudaSuccess;
+        if (on)
+            std::atexit([] {
+                WindowProfile& p = window_profile();
+                if (p.windows == 0) return;
+                std::fprintf(stderr,
+                             "[muse-profile] windows=%lld layers+allreduce=%.3f ms head+words=%.3f ms total=%.3f ms per window\n",
+                             p.windows, p.layers_ms / p.windows, p.head_ms / p.windows, p.total_ms / p.windows);
+            });
+    }
+    void begin(cudaStream_t s) {
+        if (on) cudaEventRecord(ev0, s);
+    }
+    void mark_layers(cudaStream_t s) {
+        if (on) cudaEventRecord(ev1, s);
+    }
+    void end(cudaStream_t s) {
+        if (!on) return;
+        cudaEventRecord(ev2, s);
+        cudaEventSynchronize(ev2);
+        float a = 0, b = 0, c = 0;
+        cudaEventElapsedTime(&a, ev0, ev1);
+        cudaEventElapsedTime(&b, ev1, ev2);
+        cudaEventElapsedTime(&c, ev0, ev2);
+        layers_ms += a;
+        head_ms += b;
+        total_ms += c;
+        ++windows;
+    }
+};
+
+WindowProfile& window_profile() {
+    static WindowProfile p;
+    return p;
+}
 
 /// One card's inbox: the flags it waits on, then the partial sums and the embedded rows the other card sends it.
 struct InboxLayout {
@@ -796,11 +849,15 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
             if (!load.end(st, err)) return false;
         }
     }
+    WindowProfile& prof = window_profile();
+    prof.begin(stream_);
     for (int r = kTensorCards - 1; r >= 0; --r) run(r, true, [&](int) { tensor_begin(r, rows); });
     for (int l = 0; l < g_.n_layers; ++l)
         for (int r = kTensorCards - 1; r >= 0; --r) run(r, false, [&](int) { tensor_layer(l, r, rows, tree, words > 0); });
+    prof.mark_layers(stream_);
     if (words == 0) {
         run(0, false, [&](int) { tensor_head(rows, head, logits); });
+        prof.end(stream_);
         return check(err);
     }
     WindowHead& w = ts.window;
@@ -815,6 +872,7 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
     cudaStreamWaitEvent(stream_, w.listed, 0);
     bk::place_words(w.words_h, head, words, (int) w.first1, g_.n_vocab, logits, stream_);
     cudaEventRecord(w.placed, stream_);
+    prof.end(stream_);
     return check(err);
 }
 
